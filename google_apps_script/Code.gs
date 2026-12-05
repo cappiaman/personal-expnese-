@@ -15,6 +15,7 @@
  */
 
 var DEFAULT_FOLDER_ID = "1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI";
+var DEFAULT_SPREADSHEET_ID = "1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY";
 var DEFAULT_SHEET_TITLE = "AccountsFlow Master Ledger";
 var BACKUP_FILENAME = "AccountsFlow_Full_Backup.json";
 
@@ -57,7 +58,7 @@ function doPost(e) {
       });
     }
 
-    var ssId = (payload.spreadsheetId || "").trim();
+    var ssId = (payload.spreadsheetId || "").trim() || DEFAULT_SPREADSHEET_ID;
     var ss = null;
     if (ssId) {
       ss = SpreadsheetApp.openById(ssId);

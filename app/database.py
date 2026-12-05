@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from app.config import DB_PATH
 
 DEFAULT_DRIVE_FOLDER_ID = "1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI"
+DEFAULT_SPREADSHEET_ID = "1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY"
 
 
 def utc_now_iso() -> str:
@@ -253,7 +254,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
         "currency_symbol": "₹",
         "google_sync_mode": os.getenv("GOOGLE_SYNC_MODE", "apps_script"),
         "google_drive_folder_id": os.getenv("GOOGLE_DRIVE_FOLDER_ID", DEFAULT_DRIVE_FOLDER_ID),
-        "google_spreadsheet_id": os.getenv("GOOGLE_SPREADSHEET_ID", ""),
+        "google_spreadsheet_id": os.getenv("GOOGLE_SPREADSHEET_ID", DEFAULT_SPREADSHEET_ID),
         "apps_script_url": os.getenv("GOOGLE_APPS_SCRIPT_URL", ""),
         "apps_script_secret": os.getenv("GOOGLE_APPS_SCRIPT_SECRET", ""),
         "service_account_json": "",
@@ -268,6 +269,10 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
     conn.execute(
         "UPDATE app_settings SET value = ? WHERE key = 'google_drive_folder_id' AND (value IS NULL OR TRIM(value) = '')",
         (DEFAULT_DRIVE_FOLDER_ID,),
+    )
+    conn.execute(
+        "UPDATE app_settings SET value = ? WHERE key = 'google_spreadsheet_id' AND (value IS NULL OR TRIM(value) = '')",
+        (DEFAULT_SPREADSHEET_ID,),
     )
 
 

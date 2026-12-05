@@ -1298,11 +1298,12 @@ async function loadAdminSettings() {
   const [setRes, gsRes] = await Promise.all([api('/api/admin/settings'), api('/api/admin/apps-script')]);
   const s = setRes.settings || {};
   const folderId = s.google_drive_folder_id || '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI';
+  const sheetId = (s.google_spreadsheet_id || '1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY').trim();
   $('set-org-name').value = s.organization_name || 'AccountsFlow';
   $('set-currency').value = s.currency_symbol || '₹';
   $('set-sync-mode').value = s.google_sync_mode || 'apps_script';
   $('set-folder-id').value = folderId;
-  $('set-sheet-id').value = s.google_spreadsheet_id || '';
+  $('set-sheet-id').value = sheetId;
   $('set-script-url').value = s.apps_script_url || '';
   $('set-script-secret').value = s.apps_script_secret || '';
   $('set-sa-json').value = s.service_account_json || '';
@@ -1313,9 +1314,8 @@ async function loadAdminSettings() {
     $('btn-open-drive-folder').href = `https://drive.google.com/drive/folders/${folderId}`;
   }
   if ($('btn-open-google-sheet')) {
-    const sid = (s.google_spreadsheet_id || '').trim();
-    $('btn-open-google-sheet').classList.toggle('hidden', !sid);
-    if (sid) $('btn-open-google-sheet').href = `https://docs.google.com/spreadsheets/d/${sid}`;
+    $('btn-open-google-sheet').classList.toggle('hidden', !sheetId);
+    if (sheetId) $('btn-open-google-sheet').href = `https://docs.google.com/spreadsheets/d/${sheetId}/edit`;
   }
   if ($('storage-mode-badge')) {
     const h = state.health || {};

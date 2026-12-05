@@ -14,6 +14,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 from app.database import (
     DEFAULT_DRIVE_FOLDER_ID,
+    DEFAULT_SPREADSHEET_ID,
     export_backup_snapshot,
     get_settings_dict,
     log_audit,
@@ -818,8 +819,9 @@ def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict
     settings = get_settings_dict(conn)
     mode = settings.get("google_sync_mode", "apps_script")
     folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
-    spreadsheet_id = settings.get("google_spreadsheet_id", "").strip()
+    spreadsheet_id = (settings.get("google_spreadsheet_id") or DEFAULT_SPREADSHEET_ID).strip()
     settings["google_drive_folder_id"] = folder_id
+    settings["google_spreadsheet_id"] = spreadsheet_id
 
     if mode == "disabled":
         raise ValueError("Google Sync is disabled in Admin Settings.")

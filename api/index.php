@@ -10,6 +10,7 @@ error_reporting(E_ALL);
 ini_set('display_errors', '0');
 
 define('DEFAULT_DRIVE_FOLDER_ID', '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI');
+define('DEFAULT_SPREADSHEET_ID', '1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY');
 
 $BASE_DIR = dirname(__DIR__);
 $STORAGE_ROOT = $BASE_DIR;
@@ -335,7 +336,7 @@ function init_schema(PDO $pdo): void {
         'currency_symbol' => '₹',
         'google_sync_mode' => 'apps_script',
         'google_drive_folder_id' => DEFAULT_DRIVE_FOLDER_ID,
-        'google_spreadsheet_id' => '',
+        'google_spreadsheet_id' => DEFAULT_SPREADSHEET_ID,
         'apps_script_url' => '',
         'apps_script_secret' => '',
         'service_account_json' => '',
@@ -346,6 +347,8 @@ function init_schema(PDO $pdo): void {
     foreach ($settings as $k => $v) $sStmt->execute([$k, $v]);
     $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'google_drive_folder_id' AND (value IS NULL OR TRIM(value) = '')")
         ->execute([DEFAULT_DRIVE_FOLDER_ID]);
+    $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'google_spreadsheet_id' AND (value IS NULL OR TRIM(value) = '')")
+        ->execute([DEFAULT_SPREADSHEET_ID]);
 }
 
 function backup_table_names(): array {
@@ -1622,7 +1625,7 @@ try {
             'action' => 'sync_all',
             'secret' => $s['apps_script_secret'] ?? '',
             'folderId' => $folder_id,
-            'spreadsheetId' => trim((string)($s['google_spreadsheet_id'] ?? '')),
+            'spreadsheetId' => trim((string)($s['google_spreadsheet_id'] ?? '')) ?: DEFAULT_SPREADSHEET_ID,
             'sheets' => $sheets,
             'statementFiles' => $stmt_files,
             'billFiles' => $bill_files,
