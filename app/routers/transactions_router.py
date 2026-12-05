@@ -36,6 +36,24 @@ class TagTransactionRequest(BaseModel):
     rule_pattern: Optional[str] = None
 
 
+class BulkTagTransactionsRequest(BaseModel):
+    txn_ids: List[int] = Field(..., min_length=1)
+    tag_status: str = Field("tagged", pattern="^(tagged|skipped|untagged)$")
+    classification: str = Field(
+        "company_expense",
+        pattern="^(company_expense|brother_advance|personal|transfer|business)$",
+    )
+    company_id: Optional[int] = None
+    project_id: Optional[int] = None
+    expense_type: Optional[str] = None
+    description: Optional[str] = None
+    payment_mode: Optional[str] = None
+    bill_available: bool = False
+    bill_number: Optional[str] = None
+    save_rule: bool = False
+    rule_pattern: Optional[str] = None
+
+
 def _find_matching_rule(rules: List[Dict[str, Any]], txn: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     haystack = " ".join(
         filter(
@@ -131,7 +149,7 @@ def list_transactions(
         params.extend([like] * 7)
 
     where_sql = " AND ".join(clauses)
-    safe_limit = min(max(limit, 1), 500)
+    safe_limit = min(max(limit, 1), 2000)
     safe_offset = max(offset, 0)
 
     with db_session() as conn:
@@ -259,6 +277,150 @@ def delete_rule(rule_id: int, user=Depends(require_authorized_user)):
     return {"ok": True}
 
 
+def _resolve_tag_fields(conn, body) -> Dict[str, Any]:
+    """Validate and resolve classification, company, project, and description fields."""
+    norm_class = "company_expense" if body.classification == "business" else body.classification
+    company_id = body.company_id
+    project_id = body.project_id
+    company_name = None
+    project_name = None
+
+    if norm_class == "personal":
+        company_id = None
+        project_id = None
+        company_name = "Personal"
+        project_name = "Personal"
+    elif norm_class == "transfer":
+        company_id = None
+        project_id = None
+        company_name = "Self / Contra"
+        project_name = "Internal Transfer"
+    else:
+        if company_id:
+            c_row = conn.execute("SELECT name FROM companies WHERE id = ?", (company_id,)).fetchone()
+            company_name = c_row["name"] if c_row else None
+        if project_id:
+            p_row = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()
+            project_name = p_row["name"] if p_row else None
+
+    if body.tag_status == "tagged":
+        if norm_class in ("company_expense", "brother_advance") and not company_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Please select which Company this expense belongs to.",
+            )
+        if not (body.description or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Please add a brief description for what this transaction is for.",
+            )
+
+    return {
+        "norm_class": norm_class,
+        "company_id": company_id,
+        "company_name": company_name,
+        "project_id": project_id,
+        "project_name": project_name,
+    }
+
+
+def _save_rule_if_requested(conn, body, resolved: Dict[str, Any], fallback_pattern: str, user: Dict[str, Any], now: str) -> None:
+    if not body.save_rule or body.tag_status != "tagged":
+        return
+    pattern = (body.rule_pattern or fallback_pattern or "").strip()
+    if len(pattern) < 2:
+        return
+    conn.execute(
+        """
+        INSERT INTO tagging_rules (
+            match_pattern, classification, company_id, project_id,
+            expense_type, default_description, payment_mode, bill_available,
+            created_by, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            pattern,
+            resolved["norm_class"],
+            resolved["company_id"],
+            resolved["project_id"],
+            (body.expense_type or "").strip() or None,
+            (body.description or "").strip() or None,
+            (body.payment_mode or "").strip() or None,
+            1 if body.bill_available else 0,
+            user["id"],
+            now,
+        ),
+    )
+
+
+@router.post("/bulk-tag")
+def bulk_tag_transactions(body: BulkTagTransactionsRequest, user=Depends(require_authorized_user)):
+    """Apply the same tag, bucket, company/project, description, and rule across multiple matching transactions."""
+    now = utc_now_iso()
+    updated_count = 0
+    first_payee = ""
+
+    with db_session() as conn:
+        resolved = _resolve_tag_fields(conn, body)
+        for tid in body.txn_ids:
+            txn = conn.execute("SELECT * FROM transactions WHERE id = ?", (tid,)).fetchone()
+            if not txn:
+                continue
+            if not user_can_access_account(user, txn["bank_account_id"]):
+                raise HTTPException(status_code=403, detail="Access denied to one or more transactions.")
+            if not first_payee:
+                first_payee = txn["extracted_payee"] or ""
+
+            conn.execute(
+                """
+                UPDATE transactions
+                SET tag_status = ?,
+                    classification = ?,
+                    company_id = ?,
+                    company_name = ?,
+                    project_id = ?,
+                    project_name = ?,
+                    expense_type = ?,
+                    description = ?,
+                    payment_mode = ?,
+                    bill_available = ?,
+                    bill_number = ?,
+                    tagged_by = ?,
+                    tagged_at = ?,
+                    synced_to_sheet = 0
+                WHERE id = ?
+                """,
+                (
+                    body.tag_status,
+                    resolved["norm_class"],
+                    resolved["company_id"],
+                    resolved["company_name"],
+                    resolved["project_id"],
+                    resolved["project_name"],
+                    (body.expense_type or "").strip() or None,
+                    (body.description or "").strip() or None,
+                    (body.payment_mode or txn["payment_mode"] or "Other").strip(),
+                    1 if body.bill_available else 0,
+                    (body.bill_number or "").strip() or None,
+                    user["id"],
+                    now,
+                    tid,
+                ),
+            )
+            updated_count += 1
+
+        _save_rule_if_requested(conn, body, resolved, first_payee, user, now)
+        log_audit(
+            conn,
+            user["id"],
+            user["email"],
+            "transactions_bulk_tagged",
+            f"count={updated_count}, class={resolved['norm_class']}, desc={(body.description or '')[:80]}",
+        )
+    return {"ok": True, "updated_count": updated_count}
+
+
 @router.patch("/{txn_id}")
 def tag_transaction(txn_id: int, body: TagTransactionRequest, user=Depends(require_authorized_user)):
     now = utc_now_iso()
@@ -269,40 +431,7 @@ def tag_transaction(txn_id: int, body: TagTransactionRequest, user=Depends(requi
         if not user_can_access_account(user, txn["bank_account_id"]):
             raise HTTPException(status_code=403, detail="Access denied to this account.")
 
-        norm_class = "company_expense" if body.classification == "business" else body.classification
-
-        company_name = None
-        company_id = body.company_id
-        project_name = None
-        project_id = body.project_id
-
-        if norm_class == "personal":
-            company_id = None
-            project_id = None
-            company_name = "Personal"
-            project_name = "Personal"
-        elif norm_class == "transfer":
-            company_name = "Self / Contra"
-            project_name = "Internal Transfer"
-        else:
-            if company_id:
-                c_row = conn.execute("SELECT name FROM companies WHERE id = ?", (company_id,)).fetchone()
-                company_name = c_row["name"] if c_row else None
-            if project_id:
-                p_row = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()
-                project_name = p_row["name"] if p_row else None
-
-        if body.tag_status == "tagged":
-            if norm_class in ("company_expense", "brother_advance") and not company_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Please select which Company this expense belongs to.",
-                )
-            if not (body.description or "").strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail="Please add a brief description for what this transaction is for.",
-                )
+        resolved = _resolve_tag_fields(conn, body)
 
         new_amount = round(float(body.amount), 2) if body.amount is not None else txn["amount"]
         new_orig_cur = (body.original_currency or txn["original_currency"] or "INR").strip().upper()
@@ -340,11 +469,11 @@ def tag_transaction(txn_id: int, body: TagTransactionRequest, user=Depends(requi
             """,
             (
                 body.tag_status,
-                norm_class,
-                company_id,
-                company_name,
-                project_id,
-                project_name,
+                resolved["norm_class"],
+                resolved["company_id"],
+                resolved["company_name"],
+                resolved["project_id"],
+                resolved["project_name"],
                 (body.expense_type or "").strip() or None,
                 (body.description or "").strip() or None,
                 (body.payment_mode or txn["payment_mode"] or "Other").strip(),
@@ -361,38 +490,14 @@ def tag_transaction(txn_id: int, body: TagTransactionRequest, user=Depends(requi
             ),
         )
 
-        if body.save_rule and body.tag_status == "tagged":
-            pattern = (body.rule_pattern or txn["extracted_payee"] or "").strip()
-            if len(pattern) >= 2:
-                conn.execute(
-                    """
-                    INSERT INTO tagging_rules (
-                        match_pattern, classification, company_id, project_id,
-                        expense_type, default_description, payment_mode, bill_available,
-                        created_by, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        pattern,
-                        norm_class,
-                        company_id,
-                        project_id,
-                        (body.expense_type or "").strip() or None,
-                        (body.description or "").strip() or None,
-                        (body.payment_mode or "").strip() or None,
-                        1 if body.bill_available else 0,
-                        user["id"],
-                        now,
-                    ),
-                )
+        _save_rule_if_requested(conn, body, resolved, txn["extracted_payee"] or "", user, now)
 
         log_audit(
             conn,
             user["id"],
             user["email"],
             "transaction_tagged",
-            f"txn_id={txn_id}, status={body.tag_status}, class={norm_class}, company={company_name}, mode={body.payment_mode}",
+            f"txn_id={txn_id}, status={body.tag_status}, class={resolved['norm_class']}, company={resolved['company_name']}, mode={body.payment_mode}",
         )
 
         updated = row_to_dict(

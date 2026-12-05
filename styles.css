@@ -554,6 +554,37 @@ tr.clickable-row:hover { background: #f8fafc; }
 .toast.success { background: #065f46; }
 .toast.error { background: #991b1b; }
 
+/* TAGGER LIST VIEW & VENDOR SIMILAR FILTER */
+.vendor-chips-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
+}
+.vendor-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+  border-radius: 999px; border: 1px solid var(--border); background: #f8fafc;
+  color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.vendor-chip:hover { border-color: var(--primary); background: #eff6ff; color: var(--primary); }
+.vendor-chip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+.vendor-chip .vc-count {
+  background: rgba(15, 23, 42, 0.08); padding: 1px 6px; border-radius: 999px; font-size: 11px;
+}
+.vendor-chip.active .vc-count { background: rgba(255, 255, 255, 0.24); color: #fff; }
+.vendor-banner {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px;
+}
+.bulk-bar {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  background: #0f172a; color: #fff; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px;
+}
+.inline-vendor-btn {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; font-size: 11px; font-weight: 600;
+  cursor: pointer; margin-left: 6px;
+}
+.inline-vendor-btn:hover { background: #3730a3; color: #fff; }
+tr.selected-row { background: #eff6ff !important; }
+
 @media (max-width: 1024px) {
   .auth-shell { grid-template-columns: 1fr; }
   .auth-hero { padding: 36px 24px; }

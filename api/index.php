@@ -1300,7 +1300,7 @@ try {
         $cntSt = $pdo->prepare("SELECT COUNT(*) FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id WHERE $where");
         $cntSt->execute($params);
         $total = (int)$cntSt->fetchColumn();
-        $limit = min(max((int)($_GET['limit'] ?? 200), 1), 500);
+        $limit = min(max((int)($_GET['limit'] ?? 200), 1), 2000);
         $offset = max((int)($_GET['offset'] ?? 0), 0);
         $rSt = $pdo->prepare("SELECT t.*, b.account_name, b.bank_name, b.account_kind, b.account_scope, b.default_company_id, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by WHERE $where ORDER BY t.txn_date DESC, t.id DESC LIMIT ? OFFSET ?");
         $rSt->execute(array_merge($params, [$limit, $offset]));
@@ -1341,6 +1341,61 @@ try {
         require_user($pdo, $secret, true, false);
         $pdo->prepare('DELETE FROM tagging_rules WHERE id = ?')->execute([(int)$m[1]]);
         json_out(['ok' => true]);
+    }
+
+    if ($method === 'POST' && $route === '/transactions/bulk-tag') {
+        $user = require_user($pdo, $secret, true, false);
+        $b = get_json_body();
+        $ids = $b['txn_ids'] ?? [];
+        if (!is_array($ids) || empty($ids)) json_err('Select at least one transaction to bulk tag.');
+
+        $tag_status = $b['tag_status'] ?? 'tagged';
+        $cls = ($b['classification'] ?? 'company_expense') === 'business' ? 'company_expense' : ($b['classification'] ?? 'company_expense');
+        $cid = !empty($b['company_id']) ? (int)$b['company_id'] : null;
+        $pid = !empty($b['project_id']) ? (int)$b['project_id'] : null;
+        $cname = null; $pname = null;
+        if ($cls === 'personal') { $cid = null; $pid = null; $cname = 'Personal'; $pname = 'Personal'; }
+        elseif ($cls === 'transfer') { $cid = null; $pid = null; $cname = 'Self / Contra'; $pname = 'Internal Transfer'; }
+        else {
+            if ($cid) { $cs = $pdo->prepare('SELECT name FROM companies WHERE id = ?'); $cs->execute([$cid]); $cname = ($cs->fetch()['name'] ?? null); }
+            if ($pid) { $ps = $pdo->prepare('SELECT name FROM projects WHERE id = ?'); $ps->execute([$pid]); $pname = ($ps->fetch()['name'] ?? null); }
+        }
+        $desc = trim((string)($b['description'] ?? ''));
+        if ($tag_status === 'tagged') {
+            if (in_array($cls, ['company_expense', 'brother_advance'], true) && !$cid) json_err('Please select which Company this expense belongs to.');
+            if ($desc === '') json_err('Please add a brief description for what these transactions are for.');
+        }
+
+        $now = utc_now();
+        $updated = 0; $first_payee = '';
+        $upSt = $pdo->prepare('UPDATE transactions SET tag_status=?, classification=?, company_id=?, company_name=?, project_id=?, project_name=?, expense_type=?, description=?, payment_mode=?, bill_available=?, bill_number=?, tagged_by=?, tagged_at=?, synced_to_sheet=0 WHERE id=?');
+        foreach ($ids as $raw_id) {
+            $tid = (int)$raw_id;
+            $st = $pdo->prepare('SELECT * FROM transactions WHERE id = ?');
+            $st->execute([$tid]);
+            $txn = $st->fetch();
+            if (!$txn) continue;
+            if (!can_access_account($user, (int)$txn['bank_account_id'])) json_err('Access denied.', 403);
+            if ($first_payee === '') $first_payee = (string)($txn['extracted_payee'] ?? '');
+            $upSt->execute([
+                $tag_status, $cls, $cid, $cname, $pid, $pname,
+                trim((string)($b['expense_type'] ?? '')) ?: null, $desc ?: null,
+                trim((string)($b['payment_mode'] ?? $txn['payment_mode'] ?? 'Other')),
+                !empty($b['bill_available']) ? 1 : 0,
+                trim((string)($b['bill_number'] ?? '')) ?: null,
+                $user['id'], $now, $tid,
+            ]);
+            $updated++;
+        }
+        if (!empty($b['save_rule']) && $tag_status === 'tagged') {
+            $pat = trim((string)($b['rule_pattern'] ?? $first_payee));
+            if (strlen($pat) >= 2) {
+                $pdo->prepare('INSERT INTO tagging_rules (match_pattern, classification, company_id, project_id, expense_type, default_description, payment_mode, bill_available, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                    ->execute([$pat, $cls, $cid, $pid, trim((string)($b['expense_type'] ?? '')) ?: null, $desc ?: null, trim((string)($b['payment_mode'] ?? '')) ?: null, !empty($b['bill_available']) ? 1 : 0, $user['id'], $now]);
+            }
+        }
+        log_audit($pdo, $user['id'], $user['email'], 'transactions_bulk_tagged', "count=$updated, class=$cls");
+        json_out(['ok' => true, 'updated_count' => $updated]);
     }
 
     if ($method === 'PATCH' && preg_match('#^/transactions/(\d+)$#', $route, $m)) {

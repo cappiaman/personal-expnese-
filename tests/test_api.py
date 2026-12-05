@@ -500,3 +500,54 @@ def test_client_parsed_batch_and_excel_sync(client):
     rst = client.post("/api/admin/restore-json", json={"tables": snap["tables"]}, headers=headers)
     assert rst.status_code == 200
     assert rst.json()["restored"]["transactions"] == 2
+
+
+def test_bulk_tag_similar_vendor_transactions(client):
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "Owner", "email": "owner_bulk@test.com", "password": "password123"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+    csv_data = (
+        "Date,Narration,Debit,Credit,Ref No\n"
+        "01/07/2026,UPI/401/SHADAB FOOD/shadab@okaxis,240.00,,UTR10000001\n"
+        "03/07/2026,UPI/402/SHADAB FOODS/shadab@okaxis,310.00,,UTR10000002\n"
+        "05/07/2026,UPI/403/SHADAB FOOD/shadab@okaxis,150.00,,UTR10000003\n"
+        "06/07/2026,AWS CLOUD HOSTING INVOICE,1800.00,,UTR10000004\n"
+    ).encode("utf-8")
+
+    up = client.post(
+        "/api/statements/upload-batch",
+        data={"account_mode": "auto", "auto_create_missing": "true"},
+        files=[("files", ("hdfc_bulk_test.csv", csv_data, "text/csv"))],
+        headers=headers,
+    )
+    assert up.status_code == 201
+    txns = client.get("/api/transactions?search=SHADAB", headers=headers).json()["transactions"]
+    assert len(txns) == 3
+
+    bulk = client.post(
+        "/api/transactions/bulk-tag",
+        json={
+            "txn_ids": [t["id"] for t in txns],
+            "tag_status": "tagged",
+            "classification": "personal",
+            "expense_type": "Personal Expense",
+            "description": "Food for myself",
+            "payment_mode": "UPI",
+            "bill_available": False,
+            "save_rule": True,
+            "rule_pattern": "SHADAB FOOD",
+        },
+        headers=headers,
+    )
+    assert bulk.status_code == 200
+    assert bulk.json()["updated_count"] == 3
+
+    after_shadab = client.get("/api/transactions?search=SHADAB", headers=headers).json()["transactions"]
+    assert all(t["tag_status"] == "tagged" and t["classification"] == "personal" and t["description"] == "Food for myself" for t in after_shadab)
+
+    rules = client.get("/api/transactions/rules", headers=headers).json()["rules"]
+    assert any(r["match_pattern"] == "SHADAB FOOD" and r["default_description"] == "Food for myself" for r in rules)

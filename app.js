@@ -8,6 +8,13 @@ const state = {
   queue: [],
   queueIndex: 0,
   currentStatementFilter: null,
+  taggerViewMode: 'list',
+  taggerAllTxns: [],
+  taggerSelectedIds: [],
+  taggerBulkTargetIds: null,
+  taggerEditorOpenInList: false,
+  taggerCurrentSimilarIds: [],
+  taggerCurrentVendorTerm: '',
   homePeriod: 'all',
   detailAccountId: null,
   detailPeriod: 'all',
@@ -257,11 +264,16 @@ function populateSelectors() {
   }
   $('auto-create-wrap').classList.toggle('hidden', $('upload-account-select').value !== 'auto');
   $('ledger-filter-account').innerHTML = `<option value="">All Sources</option>${accOptions}`;
+  if ($('tagger-list-account')) {
+    const prevTagAcc = $('tagger-list-account').value;
+    $('tagger-list-account').innerHTML = `<option value="">All Sources</option>${accOptions}`;
+    if (prevTagAcc) $('tagger-list-account').value = prevTagAcc;
+  }
 
   const stmtOptions = state.statements
     .map((s) => `<option value="${s.id}">${escapeHtml(s.filename)} (${s.untagged_count} untagged)</option>`)
     .join('');
-  $('tagger-statement-filter').innerHTML = `<option value="">All Untagged Transactions</option>${stmtOptions}`;
+  $('tagger-statement-filter').innerHTML = `<option value="">All Statements (Pending &amp; Tagged)</option>${stmtOptions}`;
   if (state.currentStatementFilter) $('tagger-statement-filter').value = String(state.currentStatementFilter);
 
   const coOptions = state.meta.companies
@@ -321,7 +333,7 @@ function switchPage(pageName) {
   if (pageName === 'credit-cards') loadCreditCardDashboard();
   if (pageName === 'ledger') loadLedger();
   if (pageName === 'bills') loadMissingBills();
-  if (pageName === 'tagger' && !state.queue.length) loadQueueIntoPage({});
+  if (pageName === 'tagger') loadQueueIntoPage({ preserveFilters: true });
   if (pageName === 'admin' && state.user.role === 'admin') loadAdminAll();
 }
 window.switchPage = switchPage;
@@ -909,6 +921,7 @@ function renderTransactionTable(container, txns) {
             <td>${bucketBadge(t.classification)}</td>
             <td>
               <strong>${escapeHtml(t.description || t.extracted_payee || 'Transaction')}</strong>
+              <button type="button" class="inline-vendor-btn" onclick="event.stopPropagation();jumpToSimilarVendor(${t.id})" title="Find all similar transactions for this vendor">Find Similar</button>
               <div class="muted tiny" style="text-transform:none;font-weight:400">${escapeHtml((t.raw_narration || '').slice(0, 62))}</div>
             </td>
             <td>${companyLabel}</td>
@@ -995,69 +1008,374 @@ window.reassignStatement = async function (statementId, newAccountId) {
   }
 };
 
-/* ================= DEDICATED 1-BY-1 TAGGING PAGE ================= */
-async function loadQueueIntoPage({ statement_id = null, bank_account_id = null } = {}) {
-  state.currentStatementFilter = statement_id || null;
-  if ($('tagger-statement-filter')) {
-    $('tagger-statement-filter').value = statement_id ? String(statement_id) : '';
-  }
-  const params = new URLSearchParams();
-  if (statement_id) params.set('statement_id', statement_id);
-  if (bank_account_id) params.set('bank_account_id', bank_account_id);
-
-  const res = await api(`/api/transactions/queue?${params.toString()}`);
-  state.queue = res.queue || [];
-  state.queueIndex = 0;
-
-  if (!state.queue.length && statement_id) {
-    const allRes = await api(`/api/transactions?statement_id=${statement_id}`);
-    state.queue = allRes.transactions || [];
-  }
-  renderTaggerCurrent();
+/* ================= DEDICATED TAGGING WORKFLOW (LIST VIEW + SIMILAR VENDOR BULK + FOCUS) ================= */
+function extractVendorKey(txn) {
+  let raw = (txn && (txn.extracted_payee || txn.raw_narration)) || '';
+  raw = String(raw)
+    .replace(/\b(UPI|IMPS|NEFT|RTGS|POS|ATM|DR|CR|TO|FROM|BY|PAID|PAYTM|CRED)\b/gi, ' ')
+    .replace(/[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+/g, ' ')
+    .replace(/\b\d{5,}\b/g, ' ')
+    .replace(/[/|_*-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const words = raw.split(' ').filter((w) => w.length >= 2 && !/^\d+$/.test(w));
+  return (words.slice(0, 3).join(' ') || txn.extracted_payee || 'Transaction').trim();
 }
 
-async function openQueuePage(opts = {}) {
-  switchPage('tagger');
-  await loadQueueIntoPage(opts);
+function normalizeVendorToken(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
-window.openQueuePage = openQueuePage;
 
-window.openSingleTransaction = function (txnId) {
-  const txn = window._txnCache && window._txnCache[txnId];
-  if (!txn) return;
-  state.currentStatementFilter = txn.statement_id || null;
-  state.queue = [txn];
-  state.queueIndex = 0;
-  switchPage('tagger');
-  renderTaggerCurrent();
-};
+function getTxnSearchHaystack(t) {
+  return normalizeVendorToken(
+    [t.extracted_payee, t.description, t.raw_narration, t.upi_id, t.reference_no, t.account_name].filter(Boolean).join(' ')
+  );
+}
 
-function renderTaggerCurrent() {
-  if (state.queueIndex >= state.queue.length) {
+function findMatchingTransactions(term, pool) {
+  const clean = normalizeVendorToken(term);
+  if (!clean) return [];
+  const words = clean.split(' ').filter((w) => w.length >= 3);
+  return (pool || []).filter((t) => {
+    const hay = getTxnSearchHaystack(t);
+    if (hay.includes(clean)) return true;
+    // Also match near-variants like "shadab food" <-> "shadab foods" using singular stem
+    const stem = clean.endsWith('s') && clean.length > 4 ? clean.slice(0, -1) : clean;
+    if (stem.length >= 4 && hay.includes(stem)) return true;
+    return words.length >= 2 && words.every((w) => hay.includes(w.endsWith('s') && w.length > 4 ? w.slice(0, -1) : w));
+  });
+}
+
+function buildVendorStats(txns) {
+  const groups = {};
+  (txns || []).forEach((t) => {
+    const label = extractVendorKey(t);
+    const key = normalizeVendorToken(label);
+    if (!key || key === 'transaction' || key.length < 3) return;
+    // Reuse an existing close key (e.g., "shadab food" & "shadab foods")
+    let targetKey = key;
+    if (!groups[key]) {
+      const singular = key.endsWith('s') && key.length > 4 ? key.slice(0, -1) : key;
+      const existingKey = Object.keys(groups).find(
+        (k) => k === singular || k + 's' === key || (k.length >= 5 && (k.includes(singular) || singular.includes(k)))
+      );
+      if (existingKey) targetKey = existingKey;
+    }
+    if (!groups[targetKey]) {
+      groups[targetKey] = { key: targetKey, label, count: 0, untagged: 0, debit: 0, ids: [] };
+    }
+    groups[targetKey].count += 1;
+    if (t.tag_status !== 'tagged') groups[targetKey].untagged += 1;
+    if (t.direction === 'DEBIT') groups[targetKey].debit += Number(t.amount || 0);
+    groups[targetKey].ids.push(t.id);
+  });
+  return Object.values(groups).sort((a, b) => b.count - a.count || b.debit - a.debit);
+}
+
+function getFilteredListTxns() {
+  const pool = state.taggerAllTxns || [];
+  const stmtId = $('tagger-statement-filter') ? $('tagger-statement-filter').value : '';
+  const accId = $('tagger-list-account') ? $('tagger-list-account').value : '';
+  const statusVal = $('tagger-list-status') ? $('tagger-list-status').value : 'all';
+  const searchRaw = $('tagger-list-search') ? $('tagger-list-search').value.trim() : '';
+
+  let filtered = pool.slice();
+  if (stmtId) filtered = filtered.filter((t) => String(t.statement_id) === String(stmtId));
+  if (accId) filtered = filtered.filter((t) => String(t.bank_account_id) === String(accId));
+  if (statusVal === 'untagged') {
+    filtered = filtered.filter((t) => t.tag_status === 'untagged' || t.tag_status === 'skipped');
+  } else if (statusVal === 'tagged') {
+    filtered = filtered.filter((t) => t.tag_status === 'tagged');
+  }
+
+  let vendorFilteredPool = null;
+  if (searchRaw) {
+    filtered = findMatchingTransactions(searchRaw, filtered);
+    vendorFilteredPool = findMatchingTransactions(searchRaw, pool);
+  }
+  return { filtered, vendorFilteredPool, searchRaw };
+}
+
+function renderTaggerBulkBar() {
+  const bar = $('tagger-bulk-bar');
+  if (!bar) return;
+  const count = state.taggerSelectedIds.length;
+  bar.classList.toggle('hidden', count === 0);
+  if ($('tagger-bulk-count')) $('tagger-bulk-count').textContent = count;
+}
+
+function renderTaggerListView() {
+  const listPanel = $('tagger-list-panel');
+  if (!listPanel) return;
+
+  const isList = state.taggerViewMode === 'list';
+  listPanel.classList.toggle('hidden', !isList);
+  document.querySelectorAll('#tagger-view-mode-pills .seg-pill').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === state.taggerViewMode);
+  });
+  if (!isList) return;
+
+  if (!state.taggerEditorOpenInList) {
     $('tag-txn-form').classList.add('hidden');
-    $('tag-complete-state').classList.remove('hidden');
-    $('tag-progress-badge').textContent = 'Completed';
-    $('tag-modal-title').textContent = 'Queue Complete';
+  }
+  $('tag-complete-state').classList.add('hidden');
+
+  const pool = state.taggerAllTxns || [];
+  const stmtId = $('tagger-statement-filter') ? $('tagger-statement-filter').value : '';
+  const accId = $('tagger-list-account') ? $('tagger-list-account').value : '';
+  let scopedPool = pool;
+  if (stmtId) scopedPool = scopedPool.filter((t) => String(t.statement_id) === String(stmtId));
+  if (accId) scopedPool = scopedPool.filter((t) => String(t.bank_account_id) === String(accId));
+
+  const vendorStats = buildVendorStats(scopedPool);
+  window._vendorStatsByKey = {};
+  window._txnVendorCount = {};
+  vendorStats.forEach((v) => {
+    window._vendorStatsByKey[v.key] = v;
+    v.ids.forEach((id) => {
+      window._txnVendorCount[id] = v;
+    });
+  });
+
+  const { filtered, vendorFilteredPool, searchRaw } = getFilteredListTxns();
+  window._txnCache = window._txnCache || {};
+  pool.forEach((t) => (window._txnCache[t.id] = t));
+  window._lastListFilteredIds = filtered.map((t) => t.id);
+
+  const untaggedTotal = scopedPool.filter((t) => t.tag_status !== 'tagged').length;
+  if (!state.taggerEditorOpenInList) {
+    $('tag-progress-badge').textContent = `${filtered.length} Shown · ${untaggedTotal} Untagged`;
+    $('tag-modal-title').textContent = 'Tag Transactions — Click Any Row or Vendor';
+  }
+
+  // Render Top Frequent Vendor Chips
+  const topVendors = vendorStats.slice(0, 12);
+  const activeSearchNorm = normalizeVendorToken(searchRaw);
+  $('tagger-vendor-chips-wrap').innerHTML = topVendors.length
+    ? `<span class="muted tiny" style="margin-right:4px">FREQUENT VENDORS:</span>` +
+      topVendors
+        .map((v) => {
+          const isAct = activeSearchNorm && (v.key === activeSearchNorm || activeSearchNorm.includes(v.key));
+          return `<button type="button" class="vendor-chip ${isAct ? 'active' : ''}" data-vendor-key="${escapeHtml(v.key)}">
+            <span>${escapeHtml(v.label)}</span>
+            <span class="vc-count">${v.count}× · ${fmtMoney(v.debit)}</span>
+          </button>`;
+        })
+        .join('')
+    : '';
+  $('tagger-vendor-chips-wrap').querySelectorAll('.vendor-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = window._vendorStatsByKey[btn.dataset.vendorKey];
+      if (v) filterListByVendor(v.label, true);
+    });
+  });
+
+  // Render Vendor Match Banner when filtering by vendor / search
+  const vBanner = $('tagger-vendor-banner');
+  if (searchRaw && vendorFilteredPool) {
+    const vUntagged = vendorFilteredPool.filter((t) => t.tag_status !== 'tagged');
+    const vDebit = vendorFilteredPool.filter((t) => t.direction === 'DEBIT').reduce((s, t) => s + Number(t.amount || 0), 0);
+    const vCredit = vendorFilteredPool.filter((t) => t.direction !== 'DEBIT').reduce((s, t) => s + Number(t.amount || 0), 0);
+    vBanner.classList.remove('hidden');
+    $('tagger-vendor-title').textContent = `Similar / Vendor Filter: "${searchRaw}" — ${vendorFilteredPool.length} payment(s) found`;
+    $('tagger-vendor-stats').textContent =
+      `${vUntagged.length} untagged · ${vendorFilteredPool.length - vUntagged.length} tagged · Total Paid: ${fmtMoney(vDebit)}` +
+      (vCredit > 0 ? ` · Credits: ${fmtMoney(vCredit)}` : '');
+    window._currentVendorMatches = vendorFilteredPool;
+    window._currentVendorUntagged = vUntagged;
+    if ($('btn-vendor-select-untagged')) {
+      $('btn-vendor-select-untagged').textContent = `Select Untagged (${vUntagged.length})`;
+      $('btn-vendor-select-untagged').disabled = vUntagged.length === 0;
+    }
+    if ($('btn-vendor-select-all')) {
+      $('btn-vendor-select-all').textContent = `Select All (${vendorFilteredPool.length})`;
+    }
+    if ($('btn-vendor-bulk-tag')) {
+      $('btn-vendor-bulk-tag').textContent = `Tag All ${vendorFilteredPool.length} Matching Together`;
+    }
+  } else {
+    vBanner.classList.add('hidden');
+  }
+
+  renderTaggerBulkBar();
+
+  const wrap = $('tagger-list-table-wrap');
+  if (!filtered.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:26px;text-align:center">
+      <p class="muted">No transactions match the current filter.</p>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="clearTaggerListFilters()">Show All Transactions</button>
+    </div>`;
     return;
   }
 
+  const selectedSet = new Set(state.taggerSelectedIds);
+  const allVisibleSelected = filtered.length > 0 && filtered.every((t) => selectedSet.has(t.id));
+
+  wrap.innerHTML = `<table>
+    <thead>
+      <tr>
+        <th style="width:32px"><input id="tagger-select-all-cb" type="checkbox" ${allVisibleSelected ? 'checked' : ''} title="Select all visible" /></th>
+        <th>Date</th>
+        <th>Source</th>
+        <th>Vendor / Narration (Click badge to filter similar)</th>
+        <th>Tag &amp; Description</th>
+        <th class="num">Amount</th>
+        <th>Status</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${filtered
+        .map((t) => {
+          const isDebit = t.direction === 'DEBIT';
+          const checked = selectedSet.has(t.id);
+          const vInfo = window._txnVendorCount[t.id];
+          const vCount = vInfo ? vInfo.count : 1;
+          const vLabel = vInfo ? vInfo.label : extractVendorKey(t);
+          const statusCls = t.tag_status === 'tagged' ? 'badge-green' : t.tag_status === 'skipped' ? 'badge-slate' : 'badge-amber';
+          return `<tr class="clickable-row ${checked ? 'selected-row' : ''}" onclick="openTxnFromList(${t.id})">
+            <td onclick="event.stopPropagation()">
+              <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleListTxnSelect(${t.id}, this.checked)" />
+            </td>
+            <td class="mono small">${escapeHtml(t.txn_date)}</td>
+            <td>${escapeHtml(t.account_name)}${t.merged_sources && t.merged_sources.includes(',') ? ` <span class="badge badge-green">Merged</span>` : ''}</td>
+            <td>
+              <div>
+                <strong>${escapeHtml(t.extracted_payee || extractVendorKey(t))}</strong>
+                <button type="button" class="inline-vendor-btn" data-vendor-name="${escapeHtml(vLabel)}" onclick="event.stopPropagation();filterListByVendor(this.dataset.vendorName, true)" title="See all payments to this vendor">
+                  ${vCount > 1 ? `${vCount}× Similar` : 'Filter Similar'}
+                </button>
+              </div>
+              <div class="muted tiny" style="text-transform:none;font-weight:400">${escapeHtml((t.raw_narration || '').slice(0, 72))}</div>
+            </td>
+            <td>
+              ${t.tag_status === 'tagged' ? bucketBadge(t.classification) : '<span class="badge badge-slate">Needs Tag</span>'}
+              <div class="small" style="margin-top:3px">${escapeHtml(t.description || (t.company_name ? t.company_name : '-'))}</div>
+            </td>
+            <td class="num ${isDebit ? 'text-red' : 'text-green'}">
+              <strong>${isDebit ? '-' : '+'}${fmtMoney(t.amount)}</strong>
+              ${t.original_currency && t.original_currency !== 'INR' && t.original_amount ? `<div class="muted tiny">${Number(t.original_amount).toLocaleString('en-IN')} ${escapeHtml(t.original_currency)}</div>` : ''}
+            </td>
+            <td><span class="badge ${statusCls}">${escapeHtml(t.tag_status)}</span></td>
+            <td class="row-gap-sm" onclick="event.stopPropagation()">
+              <button type="button" class="btn btn-primary btn-xs" onclick="openTxnFromList(${t.id})">Tag</button>
+              <button type="button" class="btn btn-danger btn-xs" onclick="deleteTransactionFromList(${t.id})">Del</button>
+            </td>
+          </tr>`;
+        })
+        .join('')}
+    </tbody>
+  </table>`;
+
+  const masterCb = $('tagger-select-all-cb');
+  if (masterCb) {
+    masterCb.addEventListener('change', (e) => {
+      if (e.target.checked) {
+        const union = new Set([...state.taggerSelectedIds, ...window._lastListFilteredIds]);
+        state.taggerSelectedIds = Array.from(union);
+      } else {
+        const visible = new Set(window._lastListFilteredIds);
+        state.taggerSelectedIds = state.taggerSelectedIds.filter((id) => !visible.has(id));
+      }
+      renderTaggerListView();
+    });
+  }
+}
+
+window.toggleListTxnSelect = function (txnId, isChecked) {
+  if (isChecked) {
+    if (!state.taggerSelectedIds.includes(txnId)) state.taggerSelectedIds.push(txnId);
+  } else {
+    state.taggerSelectedIds = state.taggerSelectedIds.filter((id) => id !== txnId);
+  }
+  renderTaggerListView();
+};
+
+window.filterListByVendor = function (vendorName, showAllStatuses = true) {
+  state.taggerViewMode = 'list';
+  state.taggerCurrentVendorTerm = vendorName || '';
+  if ($('tagger-list-search')) $('tagger-list-search').value = vendorName || '';
+  if (showAllStatuses && $('tagger-list-status')) $('tagger-list-status').value = 'all';
+  renderTaggerListView();
+};
+
+window.clearTaggerListFilters = function () {
+  state.taggerCurrentVendorTerm = '';
+  state.taggerSelectedIds = [];
+  if ($('tagger-list-search')) $('tagger-list-search').value = '';
+  if ($('tagger-list-status')) $('tagger-list-status').value = 'all';
+  if ($('tagger-list-account')) $('tagger-list-account').value = '';
+  if ($('tagger-statement-filter')) $('tagger-statement-filter').value = '';
+  state.currentStatementFilter = null;
+  renderTaggerListView();
+};
+
+window.jumpToSimilarVendor = async function (txnId) {
+  const txn = window._txnCache && window._txnCache[txnId];
+  const vendor = txn ? extractVendorKey(txn) : '';
+  await openQueuePage({ vendor_search: vendor });
+};
+
+window.deleteTransactionFromList = async function (txnId) {
+  const ok = await window.deleteTransaction(txnId);
+  if (ok) {
+    state.taggerAllTxns = state.taggerAllTxns.filter((t) => t.id !== txnId);
+    state.queue = state.queue.filter((t) => t.id !== txnId);
+    state.taggerSelectedIds = state.taggerSelectedIds.filter((id) => id !== txnId);
+    renderTaggerListView();
+  }
+};
+
+function populateEditorFormForTxn(txn, bulkIds = null, bulkLabel = '') {
+  state.taggerBulkTargetIds = bulkIds && bulkIds.length > 0 ? bulkIds : null;
+  const isBulk = Boolean(state.taggerBulkTargetIds);
+  const inList = state.taggerViewMode === 'list';
+
   $('tag-txn-form').classList.remove('hidden');
   $('tag-complete-state').classList.add('hidden');
+  if ($('btn-close-tag-editor')) $('btn-close-tag-editor').classList.toggle('hidden', !inList);
 
-  const txn = state.queue[state.queueIndex];
-  $('tag-progress-badge').textContent = `Transaction ${state.queueIndex + 1} of ${state.queue.length}`;
-  $('tag-account-badge').textContent = `${txn.account_name} (${KIND_LABELS[txn.account_kind] || txn.account_scope})`;
-  $('tag-modal-title').textContent = txn.extracted_payee || 'Tag Transaction';
-
-  $('tag-txn-date').textContent = txn.txn_date;
-  const isDebit = txn.direction === 'DEBIT';
-  $('tag-txn-dir').textContent = txn.direction;
-  $('tag-txn-dir').className = `badge ${isDebit ? 'badge-red' : 'badge-green'}`;
-  $('tag-txn-balance').textContent =
-    txn.closing_balance !== null && txn.closing_balance !== undefined ? `Bal: ${fmtMoney(txn.closing_balance)}` : '';
-  $('tag-txn-amount').textContent = `${isDebit ? '-' : '+'}${fmtMoney(txn.amount)}`;
-  $('tag-txn-amount').className = isDebit ? 'text-red' : 'text-green';
-  $('tag-raw-narration').textContent = txn.raw_narration || '-';
+  if (isBulk) {
+    $('tag-editor-mode-label').textContent = `Bulk Tagging ${bulkIds.length} Selected Transactions Together${bulkLabel ? ` (${bulkLabel})` : ''}`;
+    $('tag-progress-badge').textContent = `Bulk (${bulkIds.length})`;
+    $('tag-modal-title').textContent = bulkLabel ? `Tag All: ${bulkLabel}` : `Bulk Tag ${bulkIds.length} Transactions`;
+    const totalSum = state.taggerAllTxns
+      .filter((t) => bulkIds.includes(t.id) && t.direction === 'DEBIT')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    $('tag-txn-date').textContent = `${bulkIds.length} selected rows`;
+    $('tag-txn-dir').textContent = 'BULK';
+    $('tag-txn-dir').className = 'badge badge-blue';
+    $('tag-txn-balance').textContent = '';
+    $('tag-txn-amount').textContent = fmtMoney(totalSum);
+    $('tag-txn-amount').className = 'text-red';
+    $('tag-raw-narration').textContent = `Applying one classification & description across all ${bulkIds.length} chosen transactions (each transaction keeps its own original amount & date).`;
+    $('tag-orig-amount').disabled = true;
+    $('tag-inr-amount').disabled = true;
+    $('tag-orig-currency').disabled = true;
+    $('tag-inr-amount').required = false;
+  } else {
+    $('tag-editor-mode-label').textContent = inList ? 'Editing Selected Row' : `Queue Item ${state.queueIndex + 1} of ${state.queue.length}`;
+    $('tag-progress-badge').textContent = inList ? 'Quick Edit' : `Transaction ${state.queueIndex + 1} of ${state.queue.length}`;
+    $('tag-account-badge').textContent = `${txn.account_name} (${KIND_LABELS[txn.account_kind] || txn.account_scope})`;
+    $('tag-modal-title').textContent = txn.extracted_payee || 'Tag Transaction';
+    $('tag-txn-date').textContent = txn.txn_date;
+    const isDebit = txn.direction === 'DEBIT';
+    $('tag-txn-dir').textContent = txn.direction;
+    $('tag-txn-dir').className = `badge ${isDebit ? 'badge-red' : 'badge-green'}`;
+    $('tag-txn-balance').textContent =
+      txn.closing_balance !== null && txn.closing_balance !== undefined ? `Bal: ${fmtMoney(txn.closing_balance)}` : '';
+    $('tag-txn-amount').textContent = `${isDebit ? '-' : '+'}${fmtMoney(txn.amount)}`;
+    $('tag-txn-amount').className = isDebit ? 'text-red' : 'text-green';
+    $('tag-raw-narration').textContent = txn.raw_narration || '-';
+    $('tag-orig-amount').disabled = false;
+    $('tag-inr-amount').disabled = false;
+    $('tag-orig-currency').disabled = false;
+    $('tag-inr-amount').required = true;
+  }
 
   const chips = [];
   if (txn.extracted_payee) chips.push(`Payee: ${txn.extracted_payee}`);
@@ -1080,7 +1398,7 @@ function renderTaggerCurrent() {
 
   const extra = txn.extra_metadata || {};
   const extraKeys = Object.keys(extra);
-  if (extraKeys.length) {
+  if (!isBulk && extraKeys.length) {
     $('tag-extra-details').classList.remove('hidden');
     $('tag-extra-grid').innerHTML = extraKeys
       .map((k) => `<div class="info-chip"><strong>${escapeHtml(k)}:</strong> ${escapeHtml(extra[k])}</div>`)
@@ -1117,14 +1435,151 @@ function renderTaggerCurrent() {
   const mode = txn.payment_mode || txn.suggested_payment_mode || 'UPI';
   setPaymentMode(mode);
   setBillAvailable(Boolean(txn.bill_available));
-  $('tag-bill-number').value = txn.bill_number || '';
+  $('tag-bill-number').value = isBulk ? '' : (txn.bill_number || '');
   $('tag-bill-file').value = '';
-  $('tag-existing-bill').textContent = txn.bill_file_path ? 'Bill file already attached' : '';
+  $('tag-existing-bill').textContent = !isBulk && txn.bill_file_path ? 'Bill file already attached' : '';
 
-  $('tag-save-rule').checked = false;
-  $('tag-rule-pattern').value = txn.extracted_payee || '';
+  const vendorKey = bulkLabel || extractVendorKey(txn);
+  $('tag-save-rule').checked = isBulk;
+  $('tag-rule-pattern').value = vendorKey;
 
+  // Find similar payments across loaded transactions for 1-click "Apply Same Tag to All Similar"
+  const pool = state.taggerAllTxns.length ? state.taggerAllTxns : state.queue;
+  const similar = vendorKey && vendorKey.length >= 3 ? findMatchingTransactions(vendorKey, pool) : [];
+  state.taggerCurrentSimilarIds = similar.map((s) => s.id);
+  state.taggerCurrentVendorTerm = vendorKey;
+
+  const simBanner = $('tag-similar-banner');
+  const simBtn = $('btn-tag-apply-similar');
+  if (!isBulk && similar.length > 1) {
+    const simUntagged = similar.filter((s) => s.tag_status !== 'tagged').length;
+    const simSum = similar.filter((s) => s.direction === 'DEBIT').reduce((s, x) => s + Number(x.amount || 0), 0);
+    simBanner.classList.remove('hidden');
+    $('tag-similar-title').textContent = `Paid "${vendorKey}" ${similar.length} times (${simUntagged} untagged · Total ${fmtMoney(simSum)})`;
+    $('tag-similar-sub').textContent = 'Save time: apply this tag & description to all matching transactions in 1 click.';
+    simBtn.classList.remove('hidden');
+    simBtn.textContent = `Save & Apply to All ${similar.length} Similar ('${vendorKey}')`;
+  } else {
+    simBanner.classList.add('hidden');
+    simBtn.classList.add('hidden');
+  }
+
+  $('btn-tag-prev').classList.toggle('hidden', inList || isBulk);
+  $('btn-tag-skip').classList.toggle('hidden', isBulk);
+  $('btn-tag-delete').classList.toggle('hidden', isBulk);
   $('btn-tag-prev').disabled = state.queueIndex === 0;
+  $('btn-tag-save').textContent = isBulk
+    ? `Apply Tag to All ${bulkIds.length} Selected`
+    : inList
+    ? 'Save Transaction'
+    : 'Save & Next →';
+}
+
+window.openTxnFromList = function (txnId) {
+  const txn = (state.taggerAllTxns || []).find((t) => t.id === txnId) || (window._txnCache && window._txnCache[txnId]);
+  if (!txn) return;
+  state.taggerEditorOpenInList = true;
+  state.queue = [txn];
+  state.queueIndex = 0;
+  populateEditorFormForTxn(txn, null, '');
+  $('tag-txn-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+};
+
+window.openBulkTagEditor = function (ids, label = '') {
+  if (!ids || !ids.length) return toast('Select at least one transaction', 'error');
+  const first = (state.taggerAllTxns || []).find((t) => t.id === ids[0]);
+  if (!first) return;
+  state.taggerEditorOpenInList = true;
+  state.queue = [first];
+  state.queueIndex = 0;
+  populateEditorFormForTxn(first, ids, label || extractVendorKey(first));
+  $('tag-txn-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+};
+
+async function loadQueueIntoPage({ statement_id = null, bank_account_id = null, vendor_search = null, preserveFilters = false } = {}) {
+  if (!preserveFilters) {
+    state.currentStatementFilter = statement_id || null;
+    if ($('tagger-statement-filter')) {
+      $('tagger-statement-filter').value = statement_id ? String(statement_id) : '';
+    }
+    if ($('tagger-list-account')) {
+      $('tagger-list-account').value = bank_account_id ? String(bank_account_id) : '';
+    }
+  }
+  const activeStmt = $('tagger-statement-filter') && $('tagger-statement-filter').value ? Number($('tagger-statement-filter').value) : statement_id;
+
+  const qParams = new URLSearchParams();
+  if (activeStmt) qParams.set('statement_id', activeStmt);
+  if (bank_account_id) qParams.set('bank_account_id', bank_account_id);
+
+  const [qRes, allRes] = await Promise.all([
+    api(`/api/transactions/queue?${qParams.toString()}`),
+    api('/api/transactions?limit=2000'),
+  ]);
+  state.queue = qRes.queue || [];
+  state.queueIndex = 0;
+  state.taggerAllTxns = allRes.transactions || [];
+
+  if (!state.queue.length && activeStmt) {
+    state.queue = state.taggerAllTxns.filter((t) => Number(t.statement_id) === Number(activeStmt));
+  }
+
+  if (vendor_search) {
+    state.taggerViewMode = 'list';
+    if ($('tagger-list-search')) $('tagger-list-search').value = vendor_search;
+    if ($('tagger-list-status')) $('tagger-list-status').value = 'all';
+    state.taggerEditorOpenInList = false;
+  } else if (!preserveFilters && $('tagger-list-status')) {
+    const hasUntagged = state.taggerAllTxns.some((t) => t.tag_status !== 'tagged');
+    $('tagger-list-status').value = hasUntagged ? 'untagged' : 'all';
+  }
+
+  renderTaggerListView();
+  if (state.taggerViewMode === 'focus') {
+    renderTaggerCurrent();
+  }
+}
+
+async function openQueuePage(opts = {}) {
+  switchPage('tagger');
+  await loadQueueIntoPage(opts);
+}
+window.openQueuePage = openQueuePage;
+
+window.openSingleTransaction = async function (txnId) {
+  const txn = window._txnCache && window._txnCache[txnId];
+  if (!txn) return;
+  state.currentStatementFilter = txn.statement_id || null;
+  state.taggerViewMode = 'list';
+  state.taggerEditorOpenInList = true;
+  switchPage('tagger');
+  if (!state.taggerAllTxns.length) {
+    const allRes = await api('/api/transactions?limit=2000');
+    state.taggerAllTxns = allRes.transactions || [];
+  }
+  state.queue = [txn];
+  state.queueIndex = 0;
+  renderTaggerListView();
+  populateEditorFormForTxn(txn, null, '');
+};
+
+function renderTaggerCurrent() {
+  if (state.taggerViewMode === 'list') {
+    renderTaggerListView();
+    return;
+  }
+  if ($('tagger-list-panel')) $('tagger-list-panel').classList.add('hidden');
+
+  if (state.queueIndex >= state.queue.length) {
+    $('tag-txn-form').classList.add('hidden');
+    $('tag-complete-state').classList.remove('hidden');
+    $('tag-progress-badge').textContent = 'Completed';
+    $('tag-modal-title').textContent = 'Queue Complete';
+    return;
+  }
+
+  const txn = state.queue[state.queueIndex];
+  populateEditorFormForTxn(txn, null, '');
 }
 
 function setClassification(val) {
@@ -1157,11 +1612,8 @@ function setBillAvailable(flag) {
   $('bill-extra-fields').classList.toggle('hidden', !state.currentBillAvailable);
 }
 
-async function saveCurrentTransaction(tagStatus = 'tagged') {
-  const txn = state.queue[state.queueIndex];
-  if (!txn) return;
-
-  const payload = {
+function collectTagPayload(tagStatus = 'tagged') {
+  return {
     tag_status: tagStatus,
     classification: state.currentClassification,
     company_id: $('tag-company').value ? Number($('tag-company').value) : null,
@@ -1177,6 +1629,34 @@ async function saveCurrentTransaction(tagStatus = 'tagged') {
     save_rule: $('tag-save-rule').checked,
     rule_pattern: $('tag-rule-pattern').value.trim() || null,
   };
+}
+
+async function saveCurrentTransaction(tagStatus = 'tagged', applyIds = null) {
+  const targetBulkIds = applyIds || state.taggerBulkTargetIds;
+  if (targetBulkIds && targetBulkIds.length > 0) {
+    const payload = collectTagPayload(tagStatus);
+    payload.txn_ids = targetBulkIds;
+    if (!payload.rule_pattern && state.taggerCurrentVendorTerm) {
+      payload.rule_pattern = state.taggerCurrentVendorTerm;
+    }
+    const res = await api('/api/transactions/bulk-tag', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    toast(`Tagged ${res.updated_count || targetBulkIds.length} matching transactions!`, 'success');
+    state.taggerBulkTargetIds = null;
+    state.taggerSelectedIds = [];
+    if (state.taggerViewMode === 'list') {
+      state.taggerEditorOpenInList = false;
+      $('tag-txn-form').classList.add('hidden');
+    }
+    await Promise.all([loadWorkspaceData(), loadQueueIntoPage({ preserveFilters: true })]);
+    return;
+  }
+
+  const txn = state.queue[state.queueIndex];
+  if (!txn) return;
+  const payload = collectTagPayload(tagStatus);
 
   await api(`/api/transactions/${txn.id}`, {
     method: 'PATCH',
@@ -1190,9 +1670,16 @@ async function saveCurrentTransaction(tagStatus = 'tagged') {
     await api(`/api/transactions/${txn.id}/bill`, { method: 'POST', body: fd });
   }
 
-  state.queueIndex += 1;
-  renderTaggerCurrent();
-  await loadWorkspaceData();
+  if (state.taggerViewMode === 'list') {
+    toast(tagStatus === 'tagged' ? 'Transaction saved!' : 'Transaction skipped', 'success');
+    state.taggerEditorOpenInList = false;
+    $('tag-txn-form').classList.add('hidden');
+    await Promise.all([loadWorkspaceData(), loadQueueIntoPage({ preserveFilters: true })]);
+  } else {
+    state.queueIndex += 1;
+    renderTaggerCurrent();
+    await loadWorkspaceData();
+  }
 }
 
 /* ================= ADMIN PANEL ================= */
@@ -1845,11 +2332,105 @@ function bindEvents() {
     }
   });
 
-  // Dedicated 1-by-1 tagging page controls
+  // Tagger List View + Similar Vendor Filter + 1-by-1 Focus controls
+  document.querySelectorAll('#tagger-view-mode-pills .seg-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taggerViewMode = btn.dataset.view;
+      state.taggerEditorOpenInList = false;
+      state.taggerBulkTargetIds = null;
+      if (state.taggerViewMode === 'list') {
+        renderTaggerListView();
+      } else {
+        renderTaggerCurrent();
+      }
+    });
+  });
+  if ($('btn-complete-to-list')) {
+    $('btn-complete-to-list').addEventListener('click', () => {
+      state.taggerViewMode = 'list';
+      state.taggerEditorOpenInList = false;
+      renderTaggerListView();
+    });
+  }
+  if ($('btn-close-tag-editor')) {
+    $('btn-close-tag-editor').addEventListener('click', () => {
+      state.taggerEditorOpenInList = false;
+      state.taggerBulkTargetIds = null;
+      $('tag-txn-form').classList.add('hidden');
+      renderTaggerListView();
+    });
+  }
   $('tagger-statement-filter').addEventListener('change', () => {
     const val = $('tagger-statement-filter').value;
-    loadQueueIntoPage({ statement_id: val ? Number(val) : null });
+    state.currentStatementFilter = val ? Number(val) : null;
+    if (state.taggerViewMode === 'list') {
+      renderTaggerListView();
+    } else {
+      loadQueueIntoPage({ statement_id: state.currentStatementFilter });
+    }
   });
+  if ($('tagger-list-search')) {
+    $('tagger-list-search').addEventListener('input', () => renderTaggerListView());
+  }
+  if ($('tagger-list-status')) {
+    $('tagger-list-status').addEventListener('change', () => renderTaggerListView());
+  }
+  if ($('tagger-list-account')) {
+    $('tagger-list-account').addEventListener('change', () => renderTaggerListView());
+  }
+  if ($('btn-tagger-clear-filter')) {
+    $('btn-tagger-clear-filter').addEventListener('click', window.clearTaggerListFilters);
+  }
+  if ($('btn-vendor-clear')) {
+    $('btn-vendor-clear').addEventListener('click', () => filterListByVendor('', false));
+  }
+  if ($('btn-vendor-select-untagged')) {
+    $('btn-vendor-select-untagged').addEventListener('click', () => {
+      state.taggerSelectedIds = (window._currentVendorUntagged || []).map((t) => t.id);
+      renderTaggerListView();
+    });
+  }
+  if ($('btn-vendor-select-all')) {
+    $('btn-vendor-select-all').addEventListener('click', () => {
+      state.taggerSelectedIds = (window._currentVendorMatches || []).map((t) => t.id);
+      renderTaggerListView();
+    });
+  }
+  if ($('btn-vendor-bulk-tag')) {
+    $('btn-vendor-bulk-tag').addEventListener('click', () => {
+      const ids = (window._currentVendorMatches || []).map((t) => t.id);
+      const term = $('tagger-list-search') ? $('tagger-list-search').value.trim() : '';
+      openBulkTagEditor(ids, term);
+    });
+  }
+  if ($('btn-tag-selected-open')) {
+    $('btn-tag-selected-open').addEventListener('click', () => {
+      openBulkTagEditor(state.taggerSelectedIds.slice(), '');
+    });
+  }
+  if ($('btn-tag-clear-selection')) {
+    $('btn-tag-clear-selection').addEventListener('click', () => {
+      state.taggerSelectedIds = [];
+      renderTaggerListView();
+    });
+  }
+  if ($('btn-tag-filter-similar')) {
+    $('btn-tag-filter-similar').addEventListener('click', () => {
+      if (state.taggerCurrentVendorTerm) {
+        state.taggerEditorOpenInList = false;
+        filterListByVendor(state.taggerCurrentVendorTerm, true);
+      }
+    });
+  }
+  if ($('btn-tag-apply-similar')) {
+    $('btn-tag-apply-similar').addEventListener('click', async () => {
+      try {
+        await saveCurrentTransaction('tagged', state.taggerCurrentSimilarIds);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
 
   document.querySelectorAll('#pill-classification .seg-pill').forEach((btn) => {
     btn.addEventListener('click', () => setClassification(btn.dataset.val));
