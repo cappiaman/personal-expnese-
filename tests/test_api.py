@@ -1,0 +1,339 @@
+import io
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACCOUNTS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ACCOUNTS_UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("ACCOUNTS_DB_PATH", str(tmp_path / "data" / "test.db"))
+    monkeypatch.setenv("APP_SECRET_KEY", "test-secret-key-for-pytest-only-123456")
+
+    import importlib
+    import app.config as cfg
+    import app.database as db
+    import app.auth as auth
+    import app.routers.accounts_router as acc_r
+    import app.routers.transactions_router as txn_r
+    import app.main as main_mod
+
+    importlib.reload(cfg)
+    importlib.reload(db)
+    importlib.reload(auth)
+    importlib.reload(acc_r)
+    importlib.reload(txn_r)
+    importlib.reload(main_mod)
+
+    with TestClient(main_mod.app) as c:
+        yield c
+
+
+def test_multi_source_dedup_credit_cards_and_segmented_dashboards(client):
+    # 1. Admin registration + staff authorization gate
+    r1 = client.post(
+        "/api/auth/register",
+        json={"name": "Owner Admin", "email": "admin@example.com", "password": "password123"},
+    )
+    assert r1.status_code == 201
+    admin_headers = {"Authorization": f"Bearer {r1.json()['token']}"}
+
+    r2 = client.post(
+        "/api/auth/register",
+        json={"name": "Staff", "email": "staff@example.com", "password": "password123"},
+    )
+    staff_headers = {"Authorization": f"Bearer {r2.json()['token']}"}
+    assert client.get("/api/accounts", headers=staff_headers).status_code == 403
+    client.patch(f"/api/auth/users/{r2.json()['user']['id']}", json={"status": "active"}, headers=admin_headers)
+
+    # 2. Company & Project
+    co = client.post("/api/admin/companies", json={"name": "Alpha Infra"}, headers=admin_headers).json()["company"]
+    proj = client.post("/api/admin/projects", json={"name": "Site B", "company_id": co["id"]}, headers=admin_headers).json()["project"]
+
+    # 3. Create Bank Account, Paytm App, and Credit Card sources
+    bank1 = client.post(
+        "/api/accounts",
+        json={"account_kind": "bank_account", "account_name": "HDFC Savings 1", "bank_name": "HDFC", "account_number_last4": "1111", "account_scope": "mixed"},
+        headers=admin_headers,
+    ).json()["account"]
+    paytm = client.post(
+        "/api/accounts",
+        json={"account_kind": "paytm", "account_name": "Paytm App", "bank_name": "Paytm", "account_scope": "mixed"},
+        headers=admin_headers,
+    ).json()["account"]
+    card1 = client.post(
+        "/api/accounts",
+        json={"account_kind": "credit_card", "account_name": "HDFC Regalia CC", "bank_name": "HDFC", "account_number_last4": "9999", "account_scope": "mixed"},
+        headers=admin_headers,
+    ).json()["account"]
+
+    # 4. Upload Bank 1 CSV
+    bank_csv = (
+        "Date,Narration,Debit,Credit,Balance\n"
+        "01/12/2026,UPI/DR/412345678901/ULTRATECH/HDFC/cement@okhdfcbank,15000.00,,85000.00\n"
+        "02/12/2026,UPI/DR/222222222222/BROTHER RAHUL/HDFC/rahul@okicici,5000.00,,80000.00\n"
+        "03/12/2026,CRED CLUB CC BILL PAYMENT,12000.00,,68000.00\n"
+    ).encode("utf-8")
+
+    up_bank = client.post(
+        "/api/statements/upload",
+        data={"bank_account_id": str(bank1["id"])},
+        files={"file": ("hdfc1.csv", bank_csv, "text/csv")},
+        headers=staff_headers,
+    )
+    assert up_bank.status_code == 201
+    assert up_bank.json()["imported_count"] == 3
+
+    # Exact duplicate file upload must be blocked (409)
+    dup_file = client.post(
+        "/api/statements/upload",
+        data={"bank_account_id": str(bank1["id"])},
+        files={"file": ("hdfc1.csv", bank_csv, "text/csv")},
+        headers=staff_headers,
+    )
+    assert dup_file.status_code == 409
+
+    # 5. Upload Paytm Excel containing 1 overlapping UTR (412345678901, 15000) + 1 new Personal txn (800)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Date", "Transaction Details", "Other Transaction Details", "Amount", "UPI Ref No.", "Status"])
+    ws.append(["01/12/2026", "Paid to UltraTech Cement", "cement@okhdfcbank", "-15000.00", "412345678901", "SUCCESS"])
+    ws.append(["04/12/2026", "Paid to Blinkit", "blinkit@ybl", "-800.00", "999888777666", "SUCCESS"])
+    paytm_buf = io.BytesIO()
+    wb.save(paytm_buf)
+
+    up_paytm = client.post(
+        "/api/statements/upload",
+        data={"bank_account_id": str(paytm["id"])},
+        files={"file": ("paytm_dec.xlsx", paytm_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        headers=staff_headers,
+    )
+    assert up_paytm.status_code == 201
+    assert up_paytm.json()["imported_count"] == 1
+    assert up_paytm.json()["cross_duplicate_count"] == 1
+
+    # 6. Upload Credit Card CSV (Company spend 8000 + Personal spend 4000)
+    cc_csv = (
+        "Date,Merchant,Debit,Credit\n"
+        "02/12/2026,AMAZON BUSINESS INDIA,8000.00,\n"
+        "03/12/2026,BOOKMYSHOW PERSONAL,4000.00,\n"
+    ).encode("utf-8")
+    up_cc = client.post(
+        "/api/statements/upload",
+        data={"bank_account_id": str(card1["id"])},
+        files={"file": ("regalia.csv", cc_csv, "text/csv")},
+        headers=staff_headers,
+    )
+    assert up_cc.status_code == 201
+    assert up_cc.json()["imported_count"] == 2
+
+    # Verify queue has 6 total unique transactions (3 bank + 1 unique paytm + 2 card)
+    queue = client.get("/api/transactions/queue", headers=staff_headers).json()["queue"]
+    assert len(queue) == 6
+
+    # Check CRED CC BILL PAYMENT was auto-flagged as 'transfer'
+    cred_txn = next(t for t in queue if "CRED CLUB" in t["raw_narration"])
+    assert cred_txn["classification"] == "transfer"
+    # Check overlapping UltraTech txn merged Paytm source metadata
+    ultratech_txn = next(t for t in queue if t["reference_no"] == "412345678901")
+    assert "paytm" in ultratech_txn["merged_sources"]
+
+    # Tag all 6 transactions
+    for t in queue:
+        if t["id"] == ultratech_txn["id"]:
+            client.patch(f"/api/transactions/{t['id']}", json={"tag_status": "tagged", "classification": "company_expense", "company_id": co["id"], "project_id": proj["id"], "expense_type": "Vendor / Supplier Payment", "description": "Cement", "payment_mode": "UPI", "bill_available": False}, headers=staff_headers)
+        elif "BROTHER" in t["raw_narration"]:
+            client.patch(f"/api/transactions/{t['id']}", json={"tag_status": "tagged", "classification": "brother_advance", "company_id": co["id"], "project_id": proj["id"], "expense_type": "Contractor / Freelancer", "description": "Brother advance", "payment_mode": "UPI", "bill_available": True}, headers=staff_headers)
+        elif "CRED CLUB" in t["raw_narration"]:
+            client.patch(f"/api/transactions/{t['id']}", json={"tag_status": "tagged", "classification": "transfer", "description": "Regalia CC Bill Payment", "payment_mode": "Bank Transfer"}, headers=staff_headers)
+        elif "AMAZON BUSINESS" in t["raw_narration"]:
+            client.patch(f"/api/transactions/{t['id']}", json={"tag_status": "tagged", "classification": "company_expense", "company_id": co["id"], "expense_type": "Office Supplies & Admin", "description": "Office printer", "payment_mode": "Card", "bill_available": True}, headers=staff_headers)
+        else:
+            client.patch(f"/api/transactions/{t['id']}", json={"tag_status": "tagged", "classification": "personal", "expense_type": "Personal Expense", "description": "Personal spend", "payment_mode": t["payment_mode"]}, headers=staff_headers)
+
+    # 7. Verify segmented dashboards!
+    main_ov = client.get("/api/summary?scope=all", headers=staff_headers).json()["overview"]
+    assert main_ov["company_expense_debits"] == 23000.0  # 15k Bank/Paytm + 8k CC (not 38k!)
+    assert main_ov["brother_advance_debits"] == 5000.0
+    assert main_ov["personal_debits"] == 4800.0          # 800 Paytm + 4k CC
+
+    comp_ov = client.get("/api/summary?scope=company", headers=staff_headers).json()["overview"]
+    assert comp_ov["business_debits"] == 28000.0
+    assert comp_ov["personal_debits"] == 0.0
+
+    per_ov = client.get("/api/summary?scope=personal", headers=staff_headers).json()["overview"]
+    assert per_ov["personal_debits"] == 4800.0
+    assert per_ov["business_debits"] == 0.0
+
+    cc_sum = client.get("/api/summary?scope=credit_card", headers=staff_headers).json()
+    assert cc_sum["overview"]["total_debits"] == 12000.0
+    assert cc_sum["overview"]["company_expense_debits"] == 8000.0
+    assert cc_sum["overview"]["personal_debits"] == 4000.0
+    assert len(cc_sum["by_card"]) == 1
+
+    cc_txns = client.get("/api/transactions?account_kind=credit_card&limit=200", headers=staff_headers)
+    assert cc_txns.status_code == 200
+    assert cc_txns.json()["total"] == 2
+
+    # Account/Card detail endpoint & period filtering
+    acc_period = client.get("/api/accounts?date_from=2026-12-01&date_to=2026-12-02", headers=staff_headers).json()["accounts"]
+    card_period = next(a for a in acc_period if a["id"] == card1["id"])
+    assert card_period["total_debit"] == 8000.0  # 03/12 personal 4k excluded by date_to=2026-12-02
+
+    card_detail = client.get(f"/api/accounts/{card1['id']}/detail", headers=staff_headers)
+    assert card_detail.status_code == 200
+    detail_json = card_detail.json()
+    assert detail_json["summary"]["overview"]["total_debits"] == 12000.0
+    assert len(detail_json["transactions"]) == 2
+    assert len(detail_json["related_cc_payments"]) == 1  # CRED CLUB 12k CC bill payment linked
+
+    # 8. CA PDF + Excel (including separate per-card & per-account sheets!) + Re-upload round trip
+    assert client.get("/api/sync/export-pdf", headers=staff_headers).content.startswith(b"%PDF-")
+    xl = client.get("/api/sync/export-excel", headers=staff_headers)
+    assert xl.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(xl.content))
+    assert "CC Bills & Transfers" in wb.sheetnames
+    assert "Bank - HDFC Savings 1" in wb.sheetnames
+    assert "Paytm - Paytm App" in wb.sheetnames
+    assert "Card - HDFC Regalia CC" in wb.sheetnames
+    assert wb["Card - HDFC Regalia CC"].max_row == 3  # header + 2 card transactions
+    reup = client.post(
+        "/api/sync/import-excel",
+        data={"auto_sync_google": "false"},
+        files={"file": ("AccountsFlow_CA_Report.xlsx", xl.content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        headers=staff_headers,
+    )
+    assert reup.status_code == 200
+    assert reup.json()["unchanged_count"] == 6
+
+    # 9. Delete a single transaction entry, a Credit Card, and a Bank Account
+    del_txn = client.delete(f"/api/transactions/{ultratech_txn['id']}", headers=staff_headers)
+    assert del_txn.status_code == 200
+    after_txn_del = client.get("/api/summary?scope=all", headers=staff_headers).json()["overview"]
+    assert after_txn_del["company_expense_debits"] == 8000.0  # 15k removed, 8k CC remains
+
+    del_card = client.delete(f"/api/accounts/{card1['id']}", headers=admin_headers)
+    assert del_card.status_code == 200
+    assert client.get(f"/api/accounts/{card1['id']}/detail", headers=admin_headers).status_code == 404
+
+    del_bank = client.delete(f"/api/accounts/{bank1['id']}", headers=admin_headers)
+    assert del_bank.status_code == 200
+    remaining_accounts = client.get("/api/accounts", headers=admin_headers).json()["accounts"]
+    assert len(remaining_accounts) == 1
+    assert remaining_accounts[0]["id"] == paytm["id"]
+
+
+def test_batch_multi_file_upload_ai_detection_and_auto_create(client):
+    r1 = client.post(
+        "/api/auth/register",
+        json={"name": "Owner Admin", "email": "admin@example.com", "password": "password123"},
+    )
+    headers = {"Authorization": f"Bearer {r1.json()['token']}"}
+
+    # Pre-create 1 Bank Account (last4: 1111)
+    bank1 = client.post(
+        "/api/accounts",
+        json={"account_kind": "bank_account", "account_name": "HDFC Savings 1", "bank_name": "HDFC", "account_number_last4": "1111"},
+        headers=headers,
+    ).json()["account"]
+
+    # Prepare 3 files uploaded together in ONE batch with account_mode="auto":
+    # 1) Bank 1 CSV (matches HDFC 1111)
+    f1 = (
+        "HDFC Savings Account\n"
+        "Account No: XXXX1111\n"
+        "Date,Narration,Debit,Credit,Closing Balance\n"
+        "01/12/2026,UPI/DR/777888999000/SWIGGY/swiggy@ybl,650.00,,50000.00\n"
+    ).encode("utf-8")
+
+    # 2) Paytm Excel (contains same UTR 777888999000 + 1 unique 400 -> auto-creates Paytm App & merges UTR)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Date", "Transaction Details", "Other Transaction Details", "Amount", "UPI Ref No.", "Status"])
+    ws.append(["01/12/2026", "Paid to Swiggy", "swiggy@ybl", "-650.00", "777888999000", "SUCCESS"])
+    ws.append(["02/12/2026", "Paid to Uber", "uber@okaxis", "-400.00", "111222333444", "SUCCESS"])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    # 3) New Regalia Credit Card CSV (last4: 8888 -> auto-creates HDFC Regalia Credit Card ••••8888)
+    f3 = (
+        "HDFC Bank Regalia Credit Card Statement\n"
+        "Card No: XXXX XXXX XXXX 8888\n"
+        "Date,Merchant,Debit,Credit\n"
+        "03/12/2026,AIR INDIA TICKET,12500.00,\n"
+    ).encode("utf-8")
+
+    batch_res = client.post(
+        "/api/statements/upload-batch",
+        data={"account_mode": "auto", "auto_create_missing": "true"},
+        files=[
+            ("files", ("hdfc_bank.csv", f1, "text/csv")),
+            ("files", ("paytm_dec.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+            ("files", ("regalia_8888.csv", f3, "text/csv")),
+        ],
+        headers=headers,
+    )
+    assert batch_res.status_code == 201
+    data = batch_res.json()
+    assert data["total_files"] == 3
+    assert data["total_imported"] == 3  # 1 bank + 1 unique paytm + 1 card (1 UTR merged!)
+    assert data["total_cross_duplicates"] == 1
+
+    res_by_file = {r["filename"]: r for r in data["results"]}
+    assert res_by_file["hdfc_bank.csv"]["account_id"] == bank1["id"]
+    assert res_by_file["hdfc_bank.csv"]["auto_created"] is False
+
+    assert res_by_file["paytm_dec.xlsx"]["account_kind"] == "paytm"
+    assert res_by_file["paytm_dec.xlsx"]["auto_created"] is True
+    assert res_by_file["paytm_dec.xlsx"]["cross_duplicate_count"] == 1
+
+    assert res_by_file["regalia_8888.csv"]["account_kind"] == "credit_card"
+    assert res_by_file["regalia_8888.csv"]["auto_created"] is True
+    assert "8888" in res_by_file["regalia_8888.csv"]["account_name"]
+
+
+def test_credit_card_vnd_fx_recalculation_and_editing(client):
+    r1 = client.post(
+        "/api/auth/register",
+        json={"name": "Owner Admin", "email": "admin@example.com", "password": "password123"},
+    )
+    headers = {"Authorization": f"Bearer {r1.json()['token']}"}
+
+    card = client.post(
+        "/api/accounts",
+        json={"account_kind": "credit_card", "account_name": "HDFC Regalia", "bank_name": "HDFC", "account_number_last4": "8888"},
+        headers=headers,
+    ).json()["account"]
+
+    # Upload VND-only Credit Card CSV (e.g. 500,000 VND)
+    vnd_csv = (
+        "Date,Merchant,Currency,Amount\n"
+        "01/12/2026,GRAB HANOI,VND,500000\n"
+    ).encode("utf-8")
+    up = client.post(
+        "/api/statements/upload",
+        data={"bank_account_id": str(card["id"])},
+        files={"file": ("vietnam_cc.csv", vnd_csv, "text/csv")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+
+    txns = client.get(f"/api/transactions?bank_account_id={card['id']}", headers=headers).json()["transactions"]
+    assert len(txns) == 1
+    assert txns[0]["original_currency"] == "VND"
+    assert txns[0]["original_amount"] == 500000.0
+    assert txns[0]["amount"] == 1675.0
+
+    # Bulk recalculate with exact bank billing FX rate (e.g. 0.00345 including markup)
+    recalc = client.post(
+        f"/api/accounts/{card['id']}/recalculate-currency",
+        json={"currency_code": "VND", "exchange_rate": 0.00345},
+        headers=headers,
+    )
+    assert recalc.status_code == 200
+    assert recalc.json()["updated_count"] == 1
+
+    detail = client.get(f"/api/accounts/{card['id']}/detail", headers=headers).json()
+    assert detail["summary"]["overview"]["total_debits"] == 1725.0  # 500000 * 0.00345

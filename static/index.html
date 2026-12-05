@@ -1,0 +1,1108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AccountsFlow — Bank, Paytm, CRED &amp; Credit Card Hub</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- AUTHENTICATION VIEW -->
+  <section id="auth-view" class="auth-shell hidden">
+    <div class="auth-hero">
+      <div class="brand-badge">
+        <span class="brand-dot"></span>
+        <span>AccountsFlow</span>
+      </div>
+      <h1>Banks, Paytm, CRED &amp; Credit Cards — zero duplicates.</h1>
+      <p class="hero-copy">
+        Connect your bank accounts, Paytm Excel statements, CRED, and Credit Cards in one workspace. Cross-source UTR matching stops duplicate counting, separates Company, Brother Advance, and Personal expenses, and syncs clean CA reports to Google Drive &amp; Sheets.
+      </p>
+      <div class="hero-pillars">
+        <div class="pillar">
+          <strong>4 Smart Dashboards</strong>
+          <span>Main, Company, Personal &amp; Credit Card Analysis</span>
+        </div>
+        <div class="pillar">
+          <strong>Zero Duplicates</strong>
+          <span>Exact file + cross-source UTR/UPI Ref merge</span>
+        </div>
+        <div class="pillar">
+          <strong>Admin Authorization</strong>
+          <span>Anyone can sign up; Admin approves access</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="auth-card-wrap">
+      <div class="auth-card">
+        <div class="auth-tabs">
+          <button id="tab-login" class="auth-tab active" type="button">Sign In</button>
+          <button id="tab-register" class="auth-tab" type="button">Create Account</button>
+        </div>
+
+        <form id="login-form" class="stack-md">
+          <div>
+            <label for="login-email">Email Address</label>
+            <input id="login-email" type="email" required placeholder="you@company.com" autocomplete="email" />
+          </div>
+          <div>
+            <label for="login-password">Password</label>
+            <input id="login-password" type="password" required placeholder="••••••••" autocomplete="current-password" />
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Sign In to Workspace</button>
+        </form>
+
+        <form id="register-form" class="stack-md hidden">
+          <div id="first-admin-banner" class="info-banner hidden">
+            No users exist yet. The first account you create will become the <strong>Super Admin</strong>.
+          </div>
+          <div id="approval-note-banner" class="info-banner hidden">
+            New accounts require <strong>Admin authorization</strong> before accessing accounts.
+          </div>
+          <div>
+            <label for="reg-name">Full Name</label>
+            <input id="reg-name" type="text" required placeholder="Your Name" autocomplete="name" />
+          </div>
+          <div>
+            <label for="reg-email">Email Address</label>
+            <input id="reg-email" type="email" required placeholder="you@company.com" autocomplete="email" />
+          </div>
+          <div>
+            <label for="reg-password">Password (min 6 chars)</label>
+            <input id="reg-password" type="password" required minlength="6" placeholder="••••••••" autocomplete="new-password" />
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Create Account</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- PENDING / SUSPENDED AUTHORIZATION VIEW -->
+  <section id="pending-view" class="pending-shell hidden">
+    <div class="pending-card">
+      <div class="pending-icon">⏳</div>
+      <h2 id="pending-title">Awaiting Admin Authorization</h2>
+      <p id="pending-desc">
+        Your account has been created and is waiting for the workspace Admin to approve your access.
+      </p>
+      <div class="pending-meta">
+        <div><span>Signed in as</span><strong id="pending-user-email">-</strong></div>
+        <div><span>Status</span><span id="pending-user-status" class="badge badge-amber">Pending</span></div>
+      </div>
+      <div class="row-gap">
+        <button id="btn-refresh-auth" class="btn btn-primary" type="button">Check Approval Status</button>
+        <button id="btn-pending-logout" class="btn btn-ghost" type="button">Sign Out</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- MAIN WORKSPACE -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-badge dark">
+            <span class="brand-dot"></span>
+            <span id="org-title">AccountsFlow</span>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <div class="nav-section-label">Dashboards</div>
+          <button class="nav-item active" data-page="dashboard" type="button">
+            <span>Main Dashboard (All)</span>
+          </button>
+          <button class="nav-item" data-page="company-dashboard" type="button">
+            <span>Company Dashboard</span>
+          </button>
+          <button class="nav-item" data-page="personal-dashboard" type="button">
+            <span>Personal Dashboard</span>
+          </button>
+          <button class="nav-item" data-page="credit-cards" type="button">
+            <span>Credit Card Analysis</span>
+          </button>
+
+          <div class="nav-section-label">Workflows &amp; Actions</div>
+          <button class="nav-item" data-page="accounts" type="button">
+            <span>Bank, App &amp; Card Sources</span>
+          </button>
+          <button class="nav-item" data-page="upload" type="button">
+            <span>Upload Statement</span>
+          </button>
+          <button class="nav-item" data-page="tagger" type="button">
+            <span>Tag Transactions (1-by-1)</span>
+            <span id="sidebar-untagged-badge" class="pill-count warn">0</span>
+          </button>
+          <button class="nav-item" data-page="ledger" type="button">
+            <span>Transactions Ledger</span>
+          </button>
+          <button class="nav-item" data-page="bills" type="button">
+            <span>Missing Bills</span>
+            <span id="sidebar-missing-bills-badge" class="pill-count subtle">0</span>
+          </button>
+          <button class="nav-item" data-page="exports" type="button">
+            <span>CA Reports &amp; Excel Sync</span>
+          </button>
+          <button id="nav-admin" class="nav-item hidden" data-page="admin" type="button">
+            <span>Admin &amp; Authorizations</span>
+            <span id="sidebar-pending-users-badge" class="pill-count warn hidden">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div id="sidebar-sync-status" class="sync-status-text">Ready</div>
+        <div class="user-card">
+          <div class="user-info">
+            <strong id="sidebar-user-name">User</strong>
+            <span id="sidebar-user-role">Member</span>
+          </div>
+          <button id="btn-logout" class="btn btn-ghost-light btn-xs" type="button">Log out</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Main Dashboard</h2>
+          <p id="page-subtitle" class="muted">Combined overview of Company, Brother Advances, Personal &amp; Credit Cards</p>
+        </div>
+        <div class="topbar-actions row-gap-sm">
+          <button class="btn btn-secondary btn-sm" onclick="switchPage('exports')" type="button">CA Reports &amp; Sync</button>
+          <button class="btn btn-secondary btn-sm" onclick="openQueuePage({})" type="button">Tag Queue</button>
+          <button class="btn btn-primary btn-sm" onclick="switchPage('upload')" type="button">+ Upload Statement</button>
+        </div>
+      </header>
+
+      <!-- PAGE 1: MAIN DASHBOARD (COMBINED HOME) -->
+      <section id="page-dashboard" class="page">
+        <div class="filter-bar card period-bar">
+          <div class="period-pills-wrap">
+            <label>View Period</label>
+            <div class="segmented-pills compact-four" id="home-period-pills">
+              <button type="button" class="seg-pill" data-period="month">Monthly</button>
+              <button type="button" class="seg-pill" data-period="quarter">Quarterly</button>
+              <button type="button" class="seg-pill" data-period="year">Yearly</button>
+              <button type="button" class="seg-pill active" data-period="all">All Time</button>
+            </div>
+          </div>
+          <div class="filter-group">
+            <label>Company</label>
+            <select id="dash-filter-company"><option value="">All Companies</option></select>
+          </div>
+          <div class="filter-group">
+            <label>From</label>
+            <input id="dash-filter-from" type="date" />
+          </div>
+          <div class="filter-group">
+            <label>To</label>
+            <input id="dash-filter-to" type="date" />
+          </div>
+          <button id="btn-dash-apply" class="btn btn-secondary" type="button">Apply</button>
+          <button id="btn-dash-reset" class="btn btn-ghost" type="button">Reset</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card accent-blue">
+            <span class="kpi-label">Paid for Company Expense</span>
+            <strong id="kpi-co-exp-debit" class="kpi-val text-red">₹0</strong>
+            <span id="kpi-co-exp-sub" class="kpi-sub">0 transactions</span>
+          </div>
+          <div class="kpi-card accent-amber">
+            <span class="kpi-label">Gave Brother (Company)</span>
+            <strong id="kpi-brother-debit" class="kpi-val text-amber">₹0</strong>
+            <span id="kpi-brother-sub" class="kpi-sub">0 advances</span>
+          </div>
+          <div class="kpi-card accent-purple">
+            <span class="kpi-label">Personal Expense</span>
+            <strong id="kpi-per-debit" class="kpi-val">₹0</strong>
+            <span id="kpi-per-sub" class="kpi-sub">0 personal txns</span>
+          </div>
+          <div class="kpi-card accent-red">
+            <span class="kpi-label">Missing Business Bills</span>
+            <strong id="kpi-missing-bills" class="kpi-val text-red">0</strong>
+            <span id="kpi-missing-bills-amt" class="kpi-sub">₹0 unbilled · 0 untagged</span>
+          </div>
+        </div>
+
+        <!-- INTERACTIVE BANK ACCOUNTS & APPS BUTTON CARDS -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Bank Accounts &amp; Payment Apps</h3>
+              <span class="muted small">Click any account or app button to open its full statement &amp; insights page</span>
+            </div>
+            <button class="btn btn-secondary btn-xs" onclick="switchPage('accounts')" type="button">+ Manage Sources</button>
+          </div>
+          <div id="home-bank-buttons-grid" class="interactive-source-grid"></div>
+        </div>
+
+        <!-- INTERACTIVE CREDIT CARDS BOXES -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Credit Cards</h3>
+              <span class="muted small">Click any Credit Card to open its dedicated statement, spend breakdown &amp; bill reconciliation</span>
+            </div>
+            <button class="btn btn-primary btn-xs" onclick="switchPage('accounts')" type="button">+ Add Credit Card</button>
+          </div>
+          <div id="home-credit-cards-grid" class="credit-cards-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>3-Bucket Accounting Summary (Company + Personal Combined)</h3>
+            <div class="row-gap-sm">
+              <button class="btn btn-secondary btn-xs" onclick="downloadPdfNow()" type="button">Export CA PDF</button>
+              <button class="btn btn-secondary btn-xs" onclick="downloadExcelNow()" type="button">Export CA Excel</button>
+            </div>
+          </div>
+          <div id="summary-bucket-table" class="mini-table-wrap"></div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Credit Card Bills Paid from Bank Accounts</h3>
+              <span class="muted small">Excluded from expense totals to avoid double counting</span>
+            </div>
+            <div id="home-cc-bills-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Cash vs UPI &amp; Card Modes</h3>
+            </div>
+            <div id="summary-mode-bars" class="bars-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Monthly Summary (Combined)</h3>
+          </div>
+          <div id="summary-month-table" class="mini-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- DEDICATED PAGE: SINGLE BANK ACCOUNT / CREDIT CARD DETAIL -->
+      <section id="page-source-detail" class="page hidden">
+        <div class="detail-header-card card">
+          <div class="row-gap-sm" style="justify-content:space-between;width:100%;flex-wrap:wrap">
+            <div class="row-gap-sm">
+              <button id="btn-detail-back" class="btn btn-secondary btn-sm" type="button">← Back</button>
+              <div>
+                <div class="row-gap-sm">
+                  <h3 id="detail-title" style="font-size:19px">-</h3>
+                  <span id="detail-kind-badge" class="badge badge-blue">-</span>
+                </div>
+                <p id="detail-subtitle" class="muted small">-</p>
+              </div>
+            </div>
+            <div class="row-gap-sm">
+              <button id="btn-detail-upload" class="btn btn-secondary btn-sm" type="button">+ Upload Statement</button>
+              <button id="btn-detail-tag" class="btn btn-accent btn-sm" type="button">Tag Transactions (1-by-1)</button>
+              <button id="btn-detail-pdf" class="btn btn-secondary btn-sm" type="button">Export PDF</button>
+              <button id="btn-detail-excel" class="btn btn-primary btn-sm" type="button">Export Excel</button>
+              <button id="btn-detail-delete" class="btn btn-danger btn-sm" type="button">Delete Source</button>
+            </div>
+          </div>
+
+          <div class="row-gap-sm" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);justify-content:space-between;flex-wrap:wrap">
+            <div class="segmented-pills compact-four" id="detail-period-pills">
+              <button type="button" class="seg-pill" data-period="month">Monthly</button>
+              <button type="button" class="seg-pill" data-period="quarter">Quarterly</button>
+              <button type="button" class="seg-pill" data-period="year">Yearly</button>
+              <button type="button" class="seg-pill active" data-period="all">All Time</button>
+            </div>
+            <div class="row-gap-sm" style="flex-wrap:wrap">
+              <span class="muted small">Convert FX → INR:</span>
+              <select id="detail-fx-currency" style="width:auto;padding:5px 8px">
+                <option value="VND">VND (Vietnam)</option>
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+                <option value="AED">AED</option>
+                <option value="SGD">SGD</option>
+                <option value="THB">THB</option>
+                <option value="GBP">GBP</option>
+              </select>
+              <input id="detail-fx-rate" type="number" step="0.00001" value="0.00335" style="width:105px;padding:5px 8px" title="INR per 1 unit of foreign currency" />
+              <button id="btn-detail-convert-fx" class="btn btn-secondary btn-xs" type="button">Convert All to INR</button>
+              <span id="detail-period-label" class="muted small mono" style="margin-left:6px">All Time</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card accent-red">
+            <span class="kpi-label">Total Spend (Outflow)</span>
+            <strong id="detail-kpi-debit" class="kpi-val text-red">₹0</strong>
+            <span id="detail-kpi-credit" class="kpi-sub">Credits/Inflow: ₹0</span>
+          </div>
+          <div class="kpi-card accent-blue">
+            <span class="kpi-label">Company Expense</span>
+            <strong id="detail-kpi-company" class="kpi-val">₹0</strong>
+            <span id="detail-kpi-brother" class="kpi-sub">Brother: ₹0</span>
+          </div>
+          <div class="kpi-card accent-purple">
+            <span class="kpi-label">Personal Expense</span>
+            <strong id="detail-kpi-personal" class="kpi-val">₹0</strong>
+            <span id="detail-kpi-untagged" class="kpi-sub">0 untagged</span>
+          </div>
+          <div class="kpi-card accent-amber">
+            <span class="kpi-label">CC Bills / Transfers</span>
+            <strong id="detail-kpi-transfers" class="kpi-val">₹0</strong>
+            <span id="detail-kpi-missing" class="kpi-sub">0 missing bills</span>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head"><h3>Expense Categories &amp; Modes</h3></div>
+            <div id="detail-expense-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Monthly Spend Trend</h3></div>
+            <div id="detail-month-table" class="mini-table-wrap"></div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head"><h3>Uploaded Statements for this Source</h3></div>
+            <div id="detail-statements-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Credit Card Bill Payments Linked</h3></div>
+            <div id="detail-cc-payments-table" class="mini-table-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>All Transactions (<span id="detail-txn-count">0</span>)</h3>
+            <span class="muted small">Click any row to open in 1-by-1 Tagging</span>
+          </div>
+          <div id="detail-txns-table" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 2: COMPANY DASHBOARD -->
+      <section id="page-company-dashboard" class="page hidden">
+        <div class="kpi-grid">
+          <div class="kpi-card accent-blue">
+            <span class="kpi-label">Direct Company Paid</span>
+            <strong id="co-kpi-direct" class="kpi-val text-red">₹0</strong>
+            <span id="co-kpi-direct-sub" class="kpi-sub">0 txns</span>
+          </div>
+          <div class="kpi-card accent-amber">
+            <span class="kpi-label">Gave Brother (Company)</span>
+            <strong id="co-kpi-brother" class="kpi-val text-amber">₹0</strong>
+            <span id="co-kpi-brother-sub" class="kpi-sub">0 advances</span>
+          </div>
+          <div class="kpi-card accent-green">
+            <span class="kpi-label">Total Company Outflow</span>
+            <strong id="co-kpi-total" class="kpi-val">₹0</strong>
+            <span id="co-kpi-inflow" class="kpi-sub">Inflow: ₹0</span>
+          </div>
+          <div class="kpi-card accent-red">
+            <span class="kpi-label">Missing Business Bills</span>
+            <strong id="co-kpi-missing" class="kpi-val text-red">0</strong>
+            <span id="co-kpi-missing-amt" class="kpi-sub">₹0 unbilled</span>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head"><h3>Spend by Company</h3></div>
+            <div id="co-company-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Spend by Project</h3></div>
+            <div id="co-project-table" class="mini-table-wrap"></div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head"><h3>Company Expense Types</h3></div>
+            <div id="co-expense-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Company Payment Modes (UPI / Cash / Card)</h3></div>
+            <div id="co-mode-bars" class="bars-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Company &amp; Brother Transactions</h3>
+            <span class="muted small">Click any row to open in Tagging Workflow</span>
+          </div>
+          <div id="co-txns-table" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 3: PERSONAL DASHBOARD -->
+      <section id="page-personal-dashboard" class="page hidden">
+        <div class="kpi-grid three-cols">
+          <div class="kpi-card accent-purple">
+            <span class="kpi-label">Total Personal Outflow</span>
+            <strong id="per-kpi-debit" class="kpi-val text-red">₹0</strong>
+            <span id="per-kpi-count" class="kpi-sub">0 personal txns</span>
+          </div>
+          <div class="kpi-card accent-green">
+            <span class="kpi-label">Personal Credits / Refunds</span>
+            <strong id="per-kpi-credit" class="kpi-val text-green">₹0</strong>
+            <span class="kpi-sub">Personal inflow</span>
+          </div>
+          <div class="kpi-card accent-blue">
+            <span class="kpi-label">Accounts Connected</span>
+            <strong id="per-kpi-accounts" class="kpi-val">0</strong>
+            <span class="kpi-sub">Sources with personal expenses</span>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head"><h3>Personal Expense Categories</h3></div>
+            <div id="per-expense-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Personal Cash vs UPI vs Card</h3></div>
+            <div id="per-mode-bars" class="bars-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Personal Expense Transactions</h3>
+          </div>
+          <div id="per-txns-table" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: CREDIT CARD ANALYSIS -->
+      <section id="page-credit-cards" class="page hidden">
+        <div class="kpi-grid">
+          <div class="kpi-card accent-blue">
+            <span class="kpi-label">Total Credit Card Spend</span>
+            <strong id="cc-kpi-total" class="kpi-val text-red">₹0</strong>
+            <span id="cc-kpi-count" class="kpi-sub">0 card transactions</span>
+          </div>
+          <div class="kpi-card accent-green">
+            <span class="kpi-label">Company Expense on Cards</span>
+            <strong id="cc-kpi-company" class="kpi-val">₹0</strong>
+            <span id="cc-kpi-brother" class="kpi-sub">Brother: ₹0</span>
+          </div>
+          <div class="kpi-card accent-purple">
+            <span class="kpi-label">Personal Spend on Cards</span>
+            <strong id="cc-kpi-personal" class="kpi-val">₹0</strong>
+            <span id="cc-kpi-credits" class="kpi-sub">Refunds/Credits: ₹0</span>
+          </div>
+          <div class="kpi-card accent-amber">
+            <span class="kpi-label">Untagged Card Txns</span>
+            <strong id="cc-kpi-untagged" class="kpi-val text-amber">0</strong>
+            <span id="cc-kpi-missing-bills" class="kpi-sub">0 missing bills</span>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Spend by Credit Card (Click any card for its full page)</h3>
+              <button class="btn btn-primary btn-xs" onclick="switchPage('accounts')" type="button">+ Add Credit Card</button>
+            </div>
+            <div id="cc-cards-grid-page" class="credit-cards-grid" style="margin-bottom:14px"></div>
+            <div id="cc-cards-table" class="mini-table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Credit Card Categories</h3></div>
+            <div id="cc-expense-table" class="mini-table-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Credit Card Transactions</h3>
+            <span class="muted small">Click any row to tag or attach bill</span>
+          </div>
+          <div id="cc-txns-table" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 5: BANK, APP & CARD SOURCES (DEDICATED PAGE) -->
+      <section id="page-accounts" class="page hidden">
+        <div class="two-col-grid asymmetric">
+          <div class="card">
+            <div class="card-head">
+              <h3>Add Bank Account, Credit Card, Paytm, or CRED</h3>
+            </div>
+            <form id="add-account-form" class="stack-md">
+              <div>
+                <label>Source Type</label>
+                <select id="acc-kind">
+                  <option value="bank_account">Bank Account (Savings / Current)</option>
+                  <option value="credit_card">Credit Card</option>
+                  <option value="paytm">Paytm App (Excel Statement)</option>
+                  <option value="cred">CRED App</option>
+                </select>
+              </div>
+              <div>
+                <label>Nickname</label>
+                <input id="acc-name" type="text" required placeholder="e.g. HDFC Savings #1, ICICI Regalia Card, Paytm Wallet/UPI" />
+              </div>
+              <div class="two-col-fields">
+                <div>
+                  <label>Bank / Provider Name</label>
+                  <input id="acc-bank" type="text" required placeholder="HDFC, ICICI, Paytm, CRED..." />
+                </div>
+                <div>
+                  <label>Last 4 Digits</label>
+                  <input id="acc-last4" type="text" maxlength="4" placeholder="1234" />
+                </div>
+              </div>
+              <div class="two-col-fields">
+                <div>
+                  <label>Usage Scope</label>
+                  <select id="acc-scope">
+                    <option value="mixed">Personal Account (Company + Personal)</option>
+                    <option value="business">Business Only</option>
+                    <option value="personal">Strictly Personal</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Default Company (optional)</label>
+                  <select id="acc-default-company"><option value="">None</option></select>
+                </div>
+              </div>
+              <button class="btn btn-primary" type="submit">Save Source</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Connected Sources (<span id="accounts-count-badge">0</span>)</h3>
+              <button class="btn btn-secondary btn-xs" onclick="switchPage('upload')" type="button">Go to Upload Statement →</button>
+            </div>
+            <div id="accounts-list" class="stack-sm"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 6: UPLOAD STATEMENT (DEDICATED PAGE) -->
+      <section id="page-upload" class="page hidden">
+        <div class="two-col-grid asymmetric">
+          <div class="card">
+            <div class="card-head">
+              <h3>Upload Multiple Statements (AI Auto-Detect)</h3>
+              <span class="muted small">CSV, Excel (.xlsx/.xls), or PDF</span>
+            </div>
+            <div class="info-banner" style="margin-bottom:14px">
+              <strong>AI Source Detection &amp; Anti-Duplication:</strong> Drop 1 or multiple Bank, Paytm Excel, CRED, and Credit Card statements together. The system inspects headers, card numbers &amp; bank clues to match (or auto-create) the right Account/Card and merges duplicate UTRs automatically.
+            </div>
+            <form id="upload-statement-form" class="stack-md">
+              <div>
+                <label for="upload-account-select">1. Source Routing</label>
+                <select id="upload-account-select"></select>
+              </div>
+              <label id="auto-create-wrap" class="checkbox-label">
+                <input id="upload-auto-create" type="checkbox" checked />
+                <span>Auto-create missing Bank / Credit Card / Paytm source if not added yet</span>
+              </label>
+              <div id="dropzone" class="dropzone">
+                <input id="statement-file-input" type="file" accept=".csv,.xlsx,.xls,.pdf" multiple />
+                <div class="dropzone-content">
+                  <strong>2. Drop one or multiple statement files here or click to browse</strong>
+                  <span id="selected-file-label" class="muted small">Select multiple CSV, Excel (Paytm/Bank), CRED &amp; Credit Card PDF/CSV files at once</span>
+                </div>
+              </div>
+              <div id="staged-files-list" class="stack-sm hidden"></div>
+              <button id="btn-upload-submit" class="btn btn-primary" type="submit">
+                Auto-Detect &amp; Import All Statements
+              </button>
+            </form>
+
+            <div id="upload-result-card" class="upload-result-card hidden">
+              <strong id="upload-result-title">Batch Import Summary</strong>
+              <p id="upload-result-stats" class="small"></p>
+              <div id="upload-batch-breakdown" class="mini-table-wrap"></div>
+              <div class="row-gap-sm">
+                <button id="btn-upload-start-tagging" class="btn btn-accent btn-sm" type="button">Start 1-by-1 Tagging →</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Uploaded Statements History</h3>
+            </div>
+            <div id="statements-table-wrap" class="table-scroll"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 7: DEDICATED 1-BY-1 TAGGING WORKFLOW PAGE -->
+      <section id="page-tagger" class="page hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="row-gap-sm">
+                <span id="tag-progress-badge" class="badge badge-blue">Queue</span>
+                <span id="tag-account-badge" class="badge badge-slate">All Sources</span>
+              </div>
+              <h3 id="tag-modal-title" style="margin-top:6px">1-by-1 Transaction Review</h3>
+            </div>
+            <div class="row-gap-sm">
+              <select id="tagger-statement-filter" style="width:auto;min-width:210px">
+                <option value="">All Untagged Transactions</option>
+              </select>
+              <button id="btn-during-pdf" class="btn btn-secondary btn-sm" type="button">Export CA PDF</button>
+              <button id="btn-during-excel" class="btn btn-secondary btn-sm" type="button">Export CA Excel</button>
+            </div>
+          </div>
+
+          <div id="tag-complete-state" class="complete-state hidden">
+            <div class="complete-icon">✓</div>
+            <h3>All transactions in this queue are tagged!</h3>
+            <p class="muted">Your Company, Brother, Personal &amp; Credit Card dashboards are updated.</p>
+            <div class="row-gap center">
+              <button class="btn btn-accent" onclick="syncGoogleNow()" type="button">Sync to Google Drive &amp; Sheets</button>
+              <button class="btn btn-primary" onclick="downloadPdfNow(state.currentStatementFilter)" type="button">Export CA PDF</button>
+              <button class="btn btn-secondary" onclick="downloadExcelNow(state.currentStatementFilter)" type="button">Export CA Excel</button>
+              <button class="btn btn-ghost" onclick="switchPage('dashboard')" type="button">Go to Main Dashboard</button>
+            </div>
+          </div>
+
+          <form id="tag-txn-form" class="stack-md">
+            <div class="extracted-box">
+              <div class="extracted-top">
+                <div>
+                  <span class="muted tiny">DATE &amp; DIRECTION</span>
+                  <div class="row-gap-sm">
+                    <strong id="tag-txn-date">-</strong>
+                    <span id="tag-txn-dir" class="badge">-</span>
+                    <span id="tag-txn-balance" class="muted small"></span>
+                  </div>
+                </div>
+                <div class="amount-display">
+                  <strong id="tag-txn-amount">₹0.00</strong>
+                </div>
+              </div>
+
+              <div class="narration-box">
+                <span class="muted tiny">RAW STATEMENT NARRATION</span>
+                <p id="tag-raw-narration">-</p>
+              </div>
+
+              <div id="tag-extracted-chips" class="extracted-chips"></div>
+
+              <details id="tag-extra-details" class="extra-details hidden">
+                <summary>All pulled statement columns</summary>
+                <div id="tag-extra-grid" class="extra-grid"></div>
+              </details>
+
+              <div id="tag-rule-banner" class="rule-banner hidden">
+                <span>Matched rule: <strong id="tag-rule-label"></strong></span>
+                <button id="btn-apply-rule" class="btn btn-xs btn-primary" type="button">Apply Suggestion</button>
+              </div>
+            </div>
+
+            <div class="bill-panel" style="padding:10px 14px">
+              <div class="three-col-grid" style="gap:10px">
+                <div>
+                  <label for="tag-orig-currency">Original Currency</label>
+                  <select id="tag-orig-currency">
+                    <option value="INR">INR (₹)</option>
+                    <option value="VND">VND (Vietnamese Dong)</option>
+                    <option value="USD">USD ($)</option>
+                    <option value="EUR">EUR (€)</option>
+                    <option value="AED">AED</option>
+                    <option value="SGD">SGD</option>
+                    <option value="THB">THB</option>
+                    <option value="GBP">GBP (£)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="tag-orig-amount">Original Amount (<span id="tag-orig-cur-label">INR</span>)</label>
+                  <input id="tag-orig-amount" type="number" step="0.01" min="0.01" />
+                </div>
+                <div>
+                  <label for="tag-inr-amount">INR Billed Amount (₹)</label>
+                  <input id="tag-inr-amount" type="number" step="0.01" min="0.01" required />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label>1. What kind of transaction is this?</label>
+              <div class="segmented-pills four-cols" id="pill-classification">
+                <button type="button" class="seg-pill active" data-val="company_expense">Paid for Company Expense</button>
+                <button type="button" class="seg-pill" data-val="brother_advance">Gave Brother for Company Expense</button>
+                <button type="button" class="seg-pill" data-val="personal">Personal Expense</button>
+                <button type="button" class="seg-pill" data-val="transfer">CC Bill / Self Transfer / Income</button>
+              </div>
+            </div>
+
+            <div id="company-project-row" class="two-col-fields">
+              <div>
+                <div class="label-row">
+                  <label for="tag-company">2. Which Company?</label>
+                  <button id="btn-quick-company" class="link-btn hidden" type="button">+ New</button>
+                </div>
+                <select id="tag-company"></select>
+              </div>
+              <div>
+                <div class="label-row">
+                  <label for="tag-project">3. Which Project?</label>
+                  <button id="btn-quick-project" class="link-btn hidden" type="button">+ New</button>
+                </div>
+                <select id="tag-project"></select>
+              </div>
+            </div>
+
+            <div class="two-col-fields">
+              <div>
+                <label for="tag-expense-type">4. Type of Expense / Category</label>
+                <select id="tag-expense-type"></select>
+              </div>
+              <div>
+                <label for="tag-description">5. Description (What is it required for?)</label>
+                <input id="tag-description" type="text" required placeholder="e.g. Site cement, Given to brother for site labour, Personal grocery..." />
+              </div>
+            </div>
+
+            <div>
+              <label>6. Paid By (Cash, UPI, Card, or other)</label>
+              <div class="mode-pills" id="pill-payment-mode">
+                <button type="button" class="mode-pill" data-val="UPI">UPI</button>
+                <button type="button" class="mode-pill" data-val="Cash">Cash</button>
+                <button type="button" class="mode-pill" data-val="Card">Card</button>
+                <button type="button" class="mode-pill" data-val="Bank Transfer">Bank Transfer</button>
+                <button type="button" class="mode-pill" data-val="Cheque">Cheque</button>
+                <button type="button" class="mode-pill" data-val="Other">Other</button>
+              </div>
+            </div>
+
+            <div class="bill-panel">
+              <div class="bill-toggle-row">
+                <div>
+                  <label>7. Bill Available?</label>
+                  <span class="muted tiny">Track invoices for your CA &amp; upload to Google Drive</span>
+                </div>
+                <div class="segmented-pills compact" id="pill-bill">
+                  <button type="button" class="seg-pill" data-val="true">Yes — Bill Available</button>
+                  <button type="button" class="seg-pill active" data-val="false">No Bill</button>
+                </div>
+              </div>
+
+              <div id="bill-extra-fields" class="two-col-fields hidden">
+                <div>
+                  <label for="tag-bill-number">Bill / Invoice No. (optional)</label>
+                  <input id="tag-bill-number" type="text" placeholder="INV-2026-001" />
+                </div>
+                <div>
+                  <label for="tag-bill-file">Attach Bill Photo / PDF (uploads to Drive)</label>
+                  <input id="tag-bill-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" />
+                  <span id="tag-existing-bill" class="muted tiny"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="rule-save-row">
+              <label class="checkbox-label">
+                <input id="tag-save-rule" type="checkbox" />
+                <span>Remember this tagging for future transactions matching:</span>
+              </label>
+              <input id="tag-rule-pattern" type="text" class="input-inline" placeholder="Payee / keyword" />
+            </div>
+
+            <div class="modal-foot spread">
+              <div class="row-gap-sm">
+                <button id="btn-tag-prev" class="btn btn-ghost" type="button">← Previous</button>
+                <button id="btn-tag-skip" class="btn btn-ghost" type="button">Skip for Later</button>
+                <button id="btn-tag-delete" class="btn btn-danger btn-sm" type="button">Delete Entry</button>
+              </div>
+              <div class="row-gap-sm">
+                <button id="btn-tag-save" class="btn btn-primary" type="submit">Save &amp; Next →</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- PAGE 8: TRANSACTIONS LEDGER -->
+      <section id="page-ledger" class="page hidden">
+        <div class="filter-bar card">
+          <div class="filter-group grow">
+            <label>Search</label>
+            <input id="ledger-search" type="search" placeholder="Payee, UPI ID, description, UTR, narration..." />
+          </div>
+          <div class="filter-group">
+            <label>Source</label>
+            <select id="ledger-filter-account"><option value="">All</option></select>
+          </div>
+          <div class="filter-group">
+            <label>Status</label>
+            <select id="ledger-filter-status">
+              <option value="">All</option>
+              <option value="untagged">Untagged</option>
+              <option value="tagged">Tagged</option>
+              <option value="skipped">Skipped</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label>Transaction Bucket</label>
+            <select id="ledger-filter-class">
+              <option value="">All Buckets</option>
+              <option value="company_expense">Paid for Company Expense</option>
+              <option value="brother_advance">Gave Brother for Company Expense</option>
+              <option value="personal">Personal Expense</option>
+              <option value="transfer">CC Bill / Self Transfer</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label>Mode</label>
+            <select id="ledger-filter-mode">
+              <option value="">All</option>
+              <option value="UPI">UPI</option>
+              <option value="Cash">Cash</option>
+              <option value="Card">Card</option>
+              <option value="Bank Transfer">Bank Transfer</option>
+              <option value="Cheque">Cheque</option>
+            </select>
+          </div>
+          <button id="btn-ledger-apply" class="btn btn-secondary" type="button">Filter</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>All Transactions (<span id="ledger-total-count">0</span>)</h3>
+            <span class="muted small">Click any row to open it in Tag Transactions (1-by-1)</span>
+          </div>
+          <div id="ledger-table-wrap" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 9: MISSING BILLS -->
+      <section id="page-bills" class="page hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Business &amp; Brother Expenses Missing Bills</h3>
+            <span class="muted small">Click any row to attach bill or mark Bill Available</span>
+          </div>
+          <div id="missing-bills-table-wrap" class="table-scroll"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 10: CA REPORTS, EXCEL RE-UPLOAD & GOOGLE SYNC (DEDICATED PAGE) -->
+      <section id="page-exports" class="page hidden">
+        <div class="two-col-grid">
+          <div class="card stack-md">
+            <div class="card-head">
+              <h3>1. Download Clean CA Templates</h3>
+              <span class="muted small">Formatted for your Chartered Accountant</span>
+            </div>
+            <p class="muted small">
+              Includes 3-Bucket Summary (Paid for Company Expense, Gave Brother for Company Expense, Personal Expense), Company/Project totals, Missing Bills schedule, and an editable Master Ledger tab.
+            </p>
+            <div class="row-gap">
+              <button class="btn btn-primary" onclick="downloadPdfNow()" type="button">Download CA PDF Report (.pdf)</button>
+              <button class="btn btn-secondary" onclick="downloadExcelNow()" type="button">Download CA Excel Workbook (.xlsx)</button>
+            </div>
+            <hr style="border:none;border-top:1px solid var(--border);margin:4px 0" />
+            <div class="card-head" style="margin-bottom:4px">
+              <h3>2. Push Everything to Google Drive &amp; Sheets</h3>
+            </div>
+            <p class="muted small">
+              Uploads attached bills, raw statements, and updates all 7 clean CA tabs in your connected Google Spreadsheet &amp; Drive Folder.
+            </p>
+            <div class="row-gap">
+              <button class="btn btn-accent" onclick="syncGoogleNow()" type="button">Sync Bills &amp; Transactions to Google Now</button>
+            </div>
+          </div>
+
+          <div class="card stack-md">
+            <div class="card-head">
+              <h3>3. Re-upload Edited CA Excel (.xlsx)</h3>
+              <span class="muted small">Updates Dashboard + Google Sheets</span>
+            </div>
+            <p class="muted small">
+              Edited tags, buckets, descriptions, companies, projects, or bill numbers inside Excel? Upload your edited <strong>AccountsFlow_CA_Report.xlsx</strong> here to update everything automatically.
+            </p>
+            <form id="reupload-excel-form" class="stack-md">
+              <div class="dropzone" id="excel-dropzone">
+                <input id="reupload-excel-input" type="file" accept=".xlsx" required />
+                <div class="dropzone-content">
+                  <strong>Drop edited AccountsFlow_CA_Report.xlsx here or click</strong>
+                  <span id="reupload-file-label" class="muted small">Reads "Master Ledger (Editable)" by Txn ID</span>
+                </div>
+              </div>
+              <label class="checkbox-label">
+                <input id="reupload-auto-google" type="checkbox" checked />
+                <span>Automatically sync Excel edits to Google Drive &amp; Sheets</span>
+              </label>
+              <button id="btn-reupload-submit" class="btn btn-primary" type="submit">Import Excel Edits &amp; Update Dashboard</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 11: ADMIN & AUTHORIZATIONS -->
+      <section id="page-admin" class="page hidden">
+        <div class="admin-subtabs">
+          <button class="subtab active" data-admintab="users" type="button">User Authorizations</button>
+          <button class="subtab" data-admintab="masters" type="button">Companies, Projects &amp; Types</button>
+          <button class="subtab" data-admintab="google" type="button">Google Drive &amp; Sheets</button>
+          <button class="subtab" data-admintab="rules" type="button">Auto-Tag Rules</button>
+          <button class="subtab" data-admintab="audit" type="button">Audit Log</button>
+        </div>
+
+        <div id="admintab-users" class="admintab active card">
+          <div class="card-head">
+            <h3>User Authorization &amp; Access Control</h3>
+            <span class="muted small">Approve or suspend users who signed up, and control role or account access</span>
+          </div>
+          <div id="admin-users-table-wrap" class="table-scroll"></div>
+        </div>
+
+        <div id="admintab-masters" class="admintab hidden">
+          <div class="three-col-grid">
+            <div class="card">
+              <div class="card-head"><h3>Companies</h3></div>
+              <form id="add-company-form" class="inline-form">
+                <input id="new-company-name" type="text" required placeholder="Company name" />
+                <input id="new-company-code" type="text" placeholder="Code" class="input-sm" />
+                <button class="btn btn-primary btn-sm" type="submit">Add</button>
+              </form>
+              <div id="admin-companies-list" class="chip-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>Projects</h3></div>
+              <form id="add-project-form" class="stack-sm">
+                <select id="new-project-company"><option value="">Shared (All Companies)</option></select>
+                <div class="inline-form">
+                  <input id="new-project-name" type="text" required placeholder="Project name" />
+                  <button class="btn btn-primary btn-sm" type="submit">Add</button>
+                </div>
+              </form>
+              <div id="admin-projects-list" class="chip-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>Expense Types</h3></div>
+              <form id="add-expense-type-form" class="stack-sm">
+                <select id="new-expense-kind">
+                  <option value="expense">Business Expense</option>
+                  <option value="income">Income / Receipt</option>
+                  <option value="personal">Personal</option>
+                  <option value="transfer">Transfer</option>
+                </select>
+                <div class="inline-form">
+                  <input id="new-expense-name" type="text" required placeholder="Expense type" />
+                  <button class="btn btn-primary btn-sm" type="submit">Add</button>
+                </div>
+              </form>
+              <div id="admin-expense-types-list" class="chip-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="admintab-google" class="admintab hidden">
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-head">
+                <h3>Google Drive &amp; Spreadsheet Connection</h3>
+              </div>
+              <form id="google-settings-form" class="stack-md">
+                <div class="two-col-fields">
+                  <div>
+                    <label>Workspace Name</label>
+                    <input id="set-org-name" type="text" />
+                  </div>
+                  <div>
+                    <label>Currency Symbol</label>
+                    <input id="set-currency" type="text" maxlength="4" />
+                  </div>
+                </div>
+                <div>
+                  <label>Sync Method</label>
+                  <select id="set-sync-mode">
+                    <option value="apps_script">Google Apps Script Web App (Easiest - No Cloud Console needed)</option>
+                    <option value="service_account">Google Service Account JSON (Direct API)</option>
+                    <option value="disabled">Disabled (Local Excel/PDF Export Only)</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Google Drive Folder ID (or paste full folder URL)</label>
+                  <input id="set-folder-id" type="text" placeholder="e.g. 1AbCDeFgHiJkLmNoPqRsTuVwXyZ" />
+                </div>
+                <div>
+                  <label>Google Spreadsheet ID (or paste full sheet URL)</label>
+                  <input id="set-sheet-id" type="text" placeholder="e.g. 1XyZaBcDeFgHiJkLmNoPqRsTuVw" />
+                </div>
+                <div id="apps-script-fields" class="stack-sm">
+                  <div>
+                    <label>Apps Script Web App URL</label>
+                    <input id="set-script-url" type="url" placeholder="https://script.google.com/macros/s/.../exec" />
+                  </div>
+                  <div>
+                    <label>Apps Script Secret (optional)</label>
+                    <input id="set-script-secret" type="password" placeholder="Optional shared secret" />
+                  </div>
+                </div>
+                <div id="service-account-fields" class="stack-sm hidden">
+                  <div>
+                    <label>Service Account JSON</label>
+                    <textarea id="set-sa-json" rows="4" placeholder='Paste service-account.json contents here and share your Drive folder &amp; Sheet with client_email...'></textarea>
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-primary" type="submit">Save Google Settings</button>
+                  <button id="btn-test-google" class="btn btn-secondary" type="button">Test Connection</button>
+                  <button id="btn-admin-sync-now" class="btn btn-accent" type="button">Sync Now</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3>Google Apps Script Bridge (<code>Code.gs</code>)</h3>
+                <button id="btn-copy-gs" class="btn btn-secondary btn-sm" type="button">Copy Code</button>
+              </div>
+              <p class="muted small">
+                Paste this into your Google Spreadsheet → <strong>Extensions → Apps Script</strong> → Deploy as <strong>Web app</strong> (Execute as: Me, Who has access: Anyone), then paste the Web App URL on the left.
+              </p>
+              <pre id="apps-script-code" class="code-box">Loading...</pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="admintab-rules" class="admintab hidden card">
+          <div class="card-head">
+            <h3>Saved Auto-Tagging Rules</h3>
+            <span class="muted small">Matched automatically in the 1-by-1 workflow when a payee or keyword appears</span>
+          </div>
+          <div id="admin-rules-table-wrap" class="table-scroll"></div>
+        </div>
+
+        <div id="admintab-audit" class="admintab hidden card">
+          <div class="card-head">
+            <h3>Audit Log</h3>
+          </div>
+          <div id="admin-audit-table-wrap" class="table-scroll"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
