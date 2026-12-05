@@ -664,10 +664,106 @@ async function openSourceDetail(accountId, keepPeriod = false) {
       </tbody></table>`
     : '<p class="muted small">No Credit Card bill payments linked yet.</p>';
 
+  const emiSum = (data.summary && data.summary.emi_summary) || {};
+  const isCard = acc.account_kind === 'credit_card' || (emiSum.total_count || 0) > 0;
+  if ($('detail-emi-section')) {
+    $('detail-emi-section').classList.toggle('hidden', !isCard);
+    if (isCard) {
+      renderEmiSummarySection('detail', emiSum, $('detail-emi-table'), null);
+    }
+  }
+
   $('detail-txn-count').textContent = (data.transactions || []).length;
   renderTransactionTable($('detail-txns-table'), data.transactions || []);
 }
 window.openSourceDetail = openSourceDetail;
+
+function emiComponentBadge(comp) {
+  if (comp === 'principal') return '<span class="badge badge-blue">Principal</span>';
+  if (comp === 'interest') return '<span class="badge badge-amber">Extra / Interest</span>';
+  if (comp === 'tax') return '<span class="badge badge-purple">Tax (GST)</span>';
+  if (comp === 'charges') return '<span class="badge badge-red">Charges</span>';
+  return '<span class="badge badge-slate">EMI</span>';
+}
+
+function renderEmiSummarySection(prefix, emiSummary, tableEl, repaymentsEl) {
+  const s = emiSummary || {};
+  const p = s.principal || { count: 0, amount: 0 };
+  const i = s.interest || { count: 0, amount: 0 };
+  const t = s.tax || { count: 0, amount: 0 };
+  const c = s.charges || { count: 0, amount: 0 };
+
+  if ($(`${prefix}-emi-principal`)) $(`${prefix}-emi-principal`).textContent = fmtMoney(p.amount);
+  if ($(`${prefix}-emi-principal-sub`)) $(`${prefix}-emi-principal-sub`).textContent = `${p.count || 0} installments`;
+  if ($(`${prefix}-emi-interest`)) $(`${prefix}-emi-interest`).textContent = fmtMoney(i.amount);
+  if ($(`${prefix}-emi-interest-sub`)) $(`${prefix}-emi-interest-sub`).textContent = `${i.count || 0} interest entries`;
+  if ($(`${prefix}-emi-tax`)) $(`${prefix}-emi-tax`).textContent = fmtMoney(t.amount);
+  if ($(`${prefix}-emi-tax-sub`)) $(`${prefix}-emi-tax-sub`).textContent = `${t.count || 0} tax entries`;
+  if ($(`${prefix}-emi-charges`)) $(`${prefix}-emi-charges`).textContent = fmtMoney(c.amount);
+  if ($(`${prefix}-emi-charges-sub`)) $(`${prefix}-emi-charges-sub`).textContent = `${c.count || 0} fee entries`;
+
+  const items = s.items || [];
+  if (tableEl) {
+    window._txnCache = window._txnCache || {};
+    items.forEach((x) => (window._txnCache[x.id] = x));
+    tableEl.innerHTML = items.length
+      ? `<table><thead><tr><th>Date</th><th>Card</th><th>Component</th><th>Plan / Details</th><th class="num">Amount</th><th>Status</th></tr></thead><tbody>
+        ${items
+          .map(
+            (r) => `<tr class="clickable-row" onclick="openSingleTransaction(${r.id})">
+              <td class="mono small">${escapeHtml(r.txn_date)}</td>
+              <td class="small">${escapeHtml(r.account_name || '-')}</td>
+              <td>${emiComponentBadge(r.emi_component)}</td>
+              <td>
+                <strong>${escapeHtml(r.emi_plan || r.expense_type || 'EMI')}</strong>
+                <div class="muted tiny">${escapeHtml((r.description || r.raw_narration || '').slice(0, 62))}</div>
+              </td>
+              <td class="num text-red"><strong>${fmtMoney(r.amount)}</strong></td>
+              <td><span class="badge ${r.tag_status === 'tagged' ? 'badge-green' : 'badge-amber'}">${escapeHtml(r.tag_status)}</span></td>
+            </tr>`
+          )
+          .join('')}
+        </tbody></table>`
+      : '<p class="muted small">No EMI / Tax / Card Charges detected yet. Click <strong>Auto-Detect &amp; Tag EMI Now</strong> to scan existing statements.</p>';
+  }
+
+  const pays = s.card_repayments || [];
+  if (repaymentsEl) {
+    repaymentsEl.innerHTML = pays.length
+      ? `<table><thead><tr><th>Date</th><th>Paid Via / Received On</th><th>Mode &amp; Details</th><th class="num">Amount</th></tr></thead><tbody>
+        ${pays
+          .map(
+            (r) => `<tr>
+              <td class="mono small">${escapeHtml(r.txn_date)}</td>
+              <td><strong>${escapeHtml(r.account_name)}</strong><div class="muted tiny">${escapeHtml(KIND_LABELS[r.account_kind] || r.bank_name)}</div></td>
+              <td class="small">
+                <span class="badge ${r.direction === 'CREDIT' ? 'badge-green' : 'badge-blue'}">${r.direction === 'CREDIT' ? 'Received on Card' : 'Paid From Source'}</span>
+                ${escapeHtml((r.description || r.raw_narration || '').slice(0, 56))}
+              </td>
+              <td class="num ${r.direction === 'CREDIT' ? 'text-green' : 'text-red'}"><strong>${fmtMoney(r.amount)}</strong></td>
+            </tr>`
+          )
+          .join('')}
+        </tbody></table>`
+      : '<p class="muted small">Upload Bank, Paytm or CRED statements showing card bill payments (or card credits) to track how EMIs/cards were paid.</p>';
+  }
+}
+
+async function runAutoDetectEmi(bankAccountId = null) {
+  try {
+    const res = await api('/api/transactions/auto-detect-emi', {
+      method: 'POST',
+      body: JSON.stringify({ bank_account_id: bankAccountId || null, auto_tag_untagged: true }),
+    });
+    toast(
+      `Scanned ${res.scanned_count || 0} entries · Detected ${res.detected_count || 0} EMI/Charge items · Auto-tagged ${res.tagged_count || 0} new entries!`,
+      'success'
+    );
+    await refreshActiveViewsAfterDelete();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
 
 async function loadCompanyDashboard() {
   const [sumData, txnsData] = await Promise.all([
@@ -814,6 +910,7 @@ async function loadCreditCardDashboard() {
       </tbody></table>`
     : '<p class="muted small">Upload a Credit Card statement to view category analysis.</p>';
 
+  renderEmiSummarySection('cc', sumData.emi_summary || {}, $('cc-emi-table'), $('cc-how-paid-table'));
   renderTransactionTable($('cc-txns-table'), txnsData.transactions || []);
 }
 
@@ -2251,6 +2348,12 @@ function bindEvents() {
       window.deleteAccount(state.detailAccountId, $('detail-title').textContent || 'this source');
     }
   });
+  if ($('btn-cc-auto-detect-emi')) {
+    $('btn-cc-auto-detect-emi').addEventListener('click', () => runAutoDetectEmi(null));
+  }
+  if ($('btn-detail-auto-detect-emi')) {
+    $('btn-detail-auto-detect-emi').addEventListener('click', () => runAutoDetectEmi(state.detailAccountId));
+  }
   $('detail-fx-currency').addEventListener('change', () => {
     const cur = $('detail-fx-currency').value;
     if (FX_RATES[cur]) $('detail-fx-rate').value = FX_RATES[cur];

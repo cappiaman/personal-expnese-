@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.auth import require_authorized_user, user_can_access_account
 from app.config import BILLS_DIR
 from app.database import db_session, log_audit, row_to_dict, utc_now_iso
+from app.parser import detect_emi_details
 
 router = APIRouter(prefix="/api/transactions", tags=["transactions"])
 
@@ -352,6 +353,121 @@ def _save_rule_if_requested(conn, body, resolved: Dict[str, Any], fallback_patte
             now,
         ),
     )
+
+
+class AutoDetectEmiRequest(BaseModel):
+    bank_account_id: Optional[int] = None
+    auto_tag_untagged: bool = True
+
+
+@router.post("/auto-detect-emi")
+def auto_detect_and_tag_emi(body: AutoDetectEmiRequest, user=Depends(require_authorized_user)):
+    """Scan already-imported transactions for Credit Card EMI Principal/Extra/Tax/Charges and auto-tag them."""
+    if body.bank_account_id is not None and not user_can_access_account(user, body.bank_account_id):
+        raise HTTPException(status_code=403, detail="Access denied to this account.")
+
+    now = utc_now_iso()
+    scanned = 0
+    detected = 0
+    auto_tagged = 0
+
+    with db_session() as conn:
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if user["role"] != "admin" and user.get("allowed_accounts") is not None:
+            allowed = user["allowed_accounts"]
+            if not allowed:
+                return {"ok": True, "scanned_count": 0, "detected_count": 0, "tagged_count": 0}
+            placeholders = ",".join("?" for _ in allowed)
+            clauses.append(f"t.bank_account_id IN ({placeholders})")
+            params.extend(allowed)
+        if body.bank_account_id is not None:
+            clauses.append("t.bank_account_id = ?")
+            params.append(body.bank_account_id)
+
+        rows = conn.execute(
+            f"""
+            SELECT t.*, b.account_kind, b.account_scope, b.default_company_id
+            FROM transactions t
+            JOIN bank_accounts b ON b.id = t.bank_account_id
+            WHERE {' AND '.join(clauses)}
+            """,
+            params,
+        ).fetchall()
+
+        first_co = conn.execute("SELECT id, name FROM companies WHERE is_active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+        company_cache: Dict[int, Optional[str]] = {}
+
+        for row in rows:
+            scanned += 1
+            info = detect_emi_details(row["raw_narration"] or "", row["account_kind"] or "bank_account")
+            comp = info["emi_component"]
+            if not comp:
+                continue
+            detected += 1
+            plan = info["emi_plan"]
+
+            should_tag = bool(body.auto_tag_untagged and row["tag_status"] != "tagged" and row["classification"] != "transfer")
+            if should_tag:
+                cls = "personal" if row["account_scope"] == "personal" else (row["classification"] or "company_expense")
+                cid = row["company_id"]
+                cname = row["company_name"]
+                if cls == "personal":
+                    cid, cname = None, "Personal"
+                elif not cid:
+                    cid = row["default_company_id"] or (first_co["id"] if first_co else None)
+                    if cid:
+                        if cid not in company_cache:
+                            crow = conn.execute("SELECT name FROM companies WHERE id = ?", (cid,)).fetchone()
+                            company_cache[cid] = crow["name"] if crow else None
+                        cname = company_cache[cid]
+
+                new_mode = "Card" if (row["account_kind"] == "credit_card") else (row["payment_mode"] or "Card")
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET emi_component = ?,
+                        emi_plan = ?,
+                        tag_status = 'tagged',
+                        classification = ?,
+                        company_id = ?,
+                        company_name = ?,
+                        expense_type = COALESCE(NULLIF(expense_type, ''), ?),
+                        description = COALESCE(NULLIF(description, ''), ?),
+                        payment_mode = ?,
+                        tagged_by = COALESCE(tagged_by, ?),
+                        tagged_at = COALESCE(tagged_at, ?),
+                        synced_to_sheet = 0
+                    WHERE id = ?
+                    """,
+                    (
+                        comp,
+                        plan,
+                        cls,
+                        cid,
+                        cname,
+                        info["auto_expense_type"],
+                        info["auto_description"],
+                        new_mode,
+                        user["id"],
+                        now,
+                        row["id"],
+                    ),
+                )
+                auto_tagged += 1
+            else:
+                conn.execute(
+                    "UPDATE transactions SET emi_component = ?, emi_plan = ? WHERE id = ?",
+                    (comp, plan, row["id"]),
+                )
+
+        log_audit(conn, user["id"], user["email"], "emi_auto_detected", f"scanned={scanned}, detected={detected}, tagged={auto_tagged}")
+    return {
+        "ok": True,
+        "scanned_count": scanned,
+        "detected_count": detected,
+        "tagged_count": auto_tagged,
+    }
 
 
 @router.post("/bulk-tag")

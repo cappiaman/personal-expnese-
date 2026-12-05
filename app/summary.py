@@ -255,18 +255,98 @@ def build_summary(
         for r in conn.execute(
             f"""
             SELECT t.id, t.txn_date, t.amount, t.raw_narration, t.description, t.payment_mode,
-                   b.account_name, b.bank_name, b.account_kind
+                   t.direction, t.classification, b.account_name, b.bank_name, b.account_kind
             FROM transactions t
             JOIN bank_accounts b ON b.id = t.bank_account_id
             WHERE {where_sql}
-              AND t.direction = 'DEBIT'
-              AND t.classification = 'transfer'
+              AND (
+                (t.direction = 'DEBIT' AND t.classification = 'transfer')
+                OR (
+                  b.account_kind = 'credit_card'
+                  AND t.direction = 'CREDIT'
+                  AND (
+                    UPPER(t.raw_narration) LIKE '%PAYMENT%'
+                    OR UPPER(t.raw_narration) LIKE '%CRED%'
+                    OR UPPER(t.raw_narration) LIKE '%BBPS%'
+                    OR UPPER(t.raw_narration) LIKE '%AUTOPAY%'
+                    OR UPPER(t.raw_narration) LIKE '%BILLDESK%'
+                    OR t.classification = 'transfer'
+                  )
+                )
+              )
             ORDER BY t.txn_date DESC, t.id DESC
-            LIMIT 50
+            LIMIT 80
             """,
             params,
         ).fetchall()
     ]
+
+    # Separate bank/app-paid CC bill rows as well so Card section always sees "How They Were Paid" even under credit_card scope
+    card_repayments = cc_bill_rows
+    if scope == "credit_card":
+        all_pay_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT t.id, t.txn_date, t.amount, t.raw_narration, t.description, t.payment_mode,
+                       t.direction, t.classification, b.account_name, b.bank_name, b.account_kind
+                FROM transactions t
+                JOIN bank_accounts b ON b.id = t.bank_account_id
+                WHERE (t.direction = 'DEBIT' AND t.classification = 'transfer')
+                   OR (b.account_kind = 'credit_card' AND t.direction = 'CREDIT' AND (
+                        UPPER(t.raw_narration) LIKE '%PAYMENT%'
+                        OR UPPER(t.raw_narration) LIKE '%CRED%'
+                        OR UPPER(t.raw_narration) LIKE '%BBPS%'
+                        OR UPPER(t.raw_narration) LIKE '%AUTOPAY%'
+                        OR t.classification = 'transfer'
+                   ))
+                ORDER BY t.txn_date DESC, t.id DESC
+                LIMIT 80
+                """
+            ).fetchall()
+        ]
+        card_repayments = all_pay_rows
+
+    emi_rows = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT t.id, t.txn_date, t.amount, t.direction, t.raw_narration, t.description,
+                   t.expense_type, t.classification, t.tag_status, t.emi_component, t.emi_plan,
+                   t.bank_account_id, b.account_name, b.bank_name, b.account_kind
+            FROM transactions t
+            JOIN bank_accounts b ON b.id = t.bank_account_id
+            WHERE {where_sql}
+              AND t.emi_component IN ('principal', 'interest', 'tax', 'charges')
+            ORDER BY t.txn_date DESC, t.id DESC
+            LIMIT 250
+            """,
+            params,
+        ).fetchall()
+    ]
+
+    emi_buckets: Dict[str, Dict[str, Any]] = {
+        "principal": {"count": 0, "amount": 0.0},
+        "interest": {"count": 0, "amount": 0.0},
+        "tax": {"count": 0, "amount": 0.0},
+        "charges": {"count": 0, "amount": 0.0},
+    }
+    for er in emi_rows:
+        comp = er.get("emi_component")
+        if comp in emi_buckets and er.get("direction") == "DEBIT":
+            emi_buckets[comp]["count"] += 1
+            emi_buckets[comp]["amount"] = round(emi_buckets[comp]["amount"] + float(er.get("amount") or 0.0), 2)
+
+    emi_summary = {
+        "principal": emi_buckets["principal"],
+        "interest": emi_buckets["interest"],
+        "tax": emi_buckets["tax"],
+        "charges": emi_buckets["charges"],
+        "total_count": sum(b["count"] for b in emi_buckets.values()),
+        "total_amount": round(sum(b["amount"] for b in emi_buckets.values()), 2),
+        "items": emi_rows,
+        "card_repayments": card_repayments,
+    }
 
     return {
         "overview": overview,
@@ -279,6 +359,7 @@ def build_summary(
         "by_account": by_account,
         "by_card": by_card,
         "cc_bill_payments": cc_bill_rows,
+        "emi_summary": emi_summary,
     }
 
 
@@ -318,4 +399,14 @@ def _empty_summary() -> Dict[str, Any]:
         "by_account": [],
         "by_card": [],
         "cc_bill_payments": [],
+        "emi_summary": {
+            "principal": {"count": 0, "amount": 0.0},
+            "interest": {"count": 0, "amount": 0.0},
+            "tax": {"count": 0, "amount": 0.0},
+            "charges": {"count": 0, "amount": 0.0},
+            "total_count": 0,
+            "total_amount": 0.0,
+            "items": [],
+            "card_repayments": [],
+        },
     }

@@ -892,19 +892,119 @@ def _parse_pdf_bytes(
     )
 
 
+def detect_emi_details(narration: str, account_kind: str = "bank_account") -> Dict[str, Optional[str]]:
+    """Detect Credit Card EMI components (Principal, Interest/Extra, Tax, Charges) & installment plan."""
+    text = re.sub(r"\s+", " ", narration or "").strip()
+    upper = text.upper()
+    if not text:
+        return {"emi_component": None, "emi_plan": None, "auto_expense_type": None, "auto_description": None}
+
+    inst_match = re.search(
+        r"\b(?:INST(?:ALL?MENT)?|EMI)?\s*[-:#]?\s*(\d{1,2})\s*(?:/|OF)\s*(\d{1,2})\b",
+        upper,
+    )
+    plan_label = f"EMI {inst_match.group(1)}/{inst_match.group(2)}" if inst_match else None
+
+    is_emi_ctx = bool(
+        re.search(r"\b(SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD|EMI)\b", upper)
+    )
+
+    # 1. TAX (GST / IGST / CGST / SGST on EMI, Interest, Markup or Card Fee)
+    is_tax = bool(
+        re.search(
+            r"\b(IGST|CGST|SGST|UTGST|SERVICE\s*TAX)\b"
+            r"|\bGST\s*(?:@|ON\b|CHARGES?|AMOUNT|FEE)"
+            r"|\bON\s+(?:EMI|INT(?:EREST)?|MARKUP|FEE)\b.*\bGST\b"
+            r"|\bTAX\s+ON\s+(?:EMI|INTEREST)\b",
+            upper,
+        )
+    )
+    if is_tax and (account_kind == "credit_card" or is_emi_ctx or any(k in upper for k in ("IGST", "CGST", "SGST", "INTEREST", "MARKUP", "FEE"))):
+        return {
+            "emi_component": "tax",
+            "emi_plan": plan_label or "GST / IGST",
+            "auto_expense_type": "Taxes / GST / Compliance",
+            "auto_description": f"Tax / GST on Card EMI — {text[:70]}",
+        }
+
+    # 2. EXTRA / EMI INTEREST
+    is_interest = bool(
+        re.search(
+            r"\b(?:INT(?:EREST)?\s*(?:AMT|AMOUNT|COMPONENT|CHARGES?|ON\s*EMI)|FINANCE\s*CHARGES?)\b"
+            r"|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|LOAN\s*ON\s*CARD|EMI)\b.*\bINT(?:EREST)?\b",
+            upper,
+        )
+        and "INT'L" not in upper
+        and "INTL " not in upper
+    )
+    if is_interest:
+        return {
+            "emi_component": "interest",
+            "emi_plan": plan_label or "EMI Interest",
+            "auto_expense_type": "EMI Interest / Extra",
+            "auto_description": f"EMI Extra / Interest ({plan_label or 'Card'}) — {text[:65]}",
+        }
+
+    # 3. PRINCIPAL
+    is_principal = bool(
+        re.search(
+            r"\b(?:PRIN(?:CIPAL)?\s*(?:AMT|AMOUNT|COMPONENT)?)\b"
+            r"|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD)\b"
+            r"|\bEMI\b.*\b(?:INSTALLMENT|INSTALMENT|DEBIT|PRINCIPAL|REPAYMENT)\b",
+            upper,
+        )
+        or (is_emi_ctx and inst_match is not None)
+    )
+    if is_principal and (account_kind == "credit_card" or is_emi_ctx):
+        return {
+            "emi_component": "principal",
+            "emi_plan": plan_label or "EMI Principal",
+            "auto_expense_type": "EMI Principal Repayment",
+            "auto_description": f"EMI Principal ({plan_label or 'Card EMI'}) — {text[:65]}",
+        }
+
+    # 4. CARD CHARGES & FEES
+    is_charge = bool(
+        re.search(
+            r"\b(LATE\s*PAYMENT\s*FEE|OVERLIMIT\s*FEE|CONVERSION\s*FEE|PROCESSING\s*FEE|FORECLOSURE\s*FEE|PRECLOSURE\s*FEE|"
+            r"ANNUAL\s*FEE|RENEWAL\s*FEE|JOINING\s*FEE|MARKUP\s*FEE|FOREX\s*MARKUP|CURRENCY\s*CONVERSION\s*FEE|"
+            r"CASH\s*ADVANCE\s*FEE|FUEL\s*SURCHARGE|RAILWAY\s*SURCHARGE|PENALTY\s*CHARGES?|CARD\s*CHARGES?)\b",
+            upper,
+        )
+    )
+    if is_charge:
+        return {
+            "emi_component": "charges",
+            "emi_plan": "Card Fee / Charge",
+            "auto_expense_type": "Bank Charges & Interest",
+            "auto_description": f"Card Fee / Charge — {text[:70]}",
+        }
+
+    return {"emi_component": None, "emi_plan": None, "auto_expense_type": None, "auto_description": None}
+
+
 def parse_bank_statement(
     filename: str, content: bytes, bank_account_id: int, account_kind: str = "bank_account"
 ) -> Tuple[str, List[Dict[str, Any]]]:
     ext = Path(filename).suffix.lower().lstrip(".")
     if ext == "csv":
-        return "csv", _parse_csv_bytes(content, bank_account_id)
-    if ext in ("xlsx", "xlsm"):
-        return "xlsx", _parse_xlsx_bytes(content, bank_account_id)
-    if ext == "xls":
-        return "xls", _parse_xls_bytes(content, bank_account_id)
-    if ext == "pdf":
-        return "pdf", _parse_pdf_bytes(content, bank_account_id, account_kind=account_kind)
-    raise ValueError(f"Unsupported file type '.{ext}'. Please upload CSV, XLSX, XLS, or PDF.")
+        ftype, txns = "csv", _parse_csv_bytes(content, bank_account_id)
+    elif ext in ("xlsx", "xlsm"):
+        ftype, txns = "xlsx", _parse_xlsx_bytes(content, bank_account_id)
+    elif ext == "xls":
+        ftype, txns = "xls", _parse_xls_bytes(content, bank_account_id)
+    elif ext == "pdf":
+        ftype, txns = "pdf", _parse_pdf_bytes(content, bank_account_id, account_kind=account_kind)
+    else:
+        raise ValueError(f"Unsupported file type '.{ext}'. Please upload CSV, XLSX, XLS, or PDF.")
+
+    for t in txns:
+        emi = detect_emi_details(t.get("raw_narration", ""), account_kind)
+        t["emi_component"] = emi["emi_component"]
+        t["emi_plan"] = emi["emi_plan"]
+        t["auto_expense_type"] = emi["auto_expense_type"]
+        t["auto_description"] = emi["auto_description"]
+    return ftype, txns
 
 
 PROVIDER_ALIASES = [

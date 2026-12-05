@@ -700,6 +700,13 @@
     }
 
     const signals = detectStatementSourceSignalsClient(filename, combinedMeta, sampleRows);
+    for (const t of allTxns) {
+      const emi = detectEmiDetailsClient(t.raw_narration, signals.detected_kind);
+      t.emi_component = emi.emi_component;
+      t.emi_plan = emi.emi_plan;
+      t.auto_expense_type = emi.auto_expense_type;
+      t.auto_description = emi.auto_description;
+    }
     return {
       filename,
       file_type: fileType,
@@ -708,6 +715,58 @@
       signals,
       transactions: allTxns,
     };
+  }
+
+  function detectEmiDetailsClient(narration, accountKind) {
+    const text = String(narration || '').replace(/\s+/g, ' ').trim();
+    const upper = text.toUpperCase();
+    if (!text) return { emi_component: null, emi_plan: null, auto_expense_type: null, auto_description: null };
+
+    const instMatch = /\b(?:INST(?:ALL?MENT)?|EMI)?\s*[-:#]?\s*(\d{1,2})\s*(?:\/|OF)\s*(\d{1,2})\b/i.exec(upper);
+    const planLabel = instMatch ? `EMI ${instMatch[1]}/${instMatch[2]}` : null;
+    const isEmiCtx = /\b(SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD|EMI)\b/i.test(upper);
+
+    if (/\b(IGST|CGST|SGST|UTGST|SERVICE\s*TAX)\b|\bGST\s*(?:@|ON\b|CHARGES?|AMOUNT|FEE)|\bON\s+(?:EMI|INT(?:EREST)?|MARKUP|FEE)\b.*\bGST\b|\bTAX\s+ON\s+(?:EMI|INTEREST)\b/i.test(upper)) {
+      if (accountKind === 'credit_card' || isEmiCtx || /\b(IGST|CGST|SGST|INTEREST|MARKUP|FEE)\b/i.test(upper)) {
+        return {
+          emi_component: 'tax',
+          emi_plan: planLabel || 'GST / IGST',
+          auto_expense_type: 'Taxes / GST / Compliance',
+          auto_description: `Tax / GST on Card EMI — ${text.slice(0, 70)}`,
+        };
+      }
+    }
+
+    if (!upper.includes("INT'L") && !upper.includes('INTL ') &&
+      (/\b(?:INT(?:EREST)?\s*(?:AMT|AMOUNT|COMPONENT|CHARGES?|ON\s*EMI)|FINANCE\s*CHARGES?)\b|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|LOAN\s*ON\s*CARD|EMI)\b.*\bINT(?:EREST)?\b/i.test(upper))) {
+      return {
+        emi_component: 'interest',
+        emi_plan: planLabel || 'EMI Interest',
+        auto_expense_type: 'EMI Interest / Extra',
+        auto_description: `EMI Extra / Interest (${planLabel || 'Card'}) — ${text.slice(0, 65)}`,
+      };
+    }
+
+    if ((/\b(?:PRIN(?:CIPAL)?\s*(?:AMT|AMOUNT|COMPONENT)?)\b|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD)\b|\bEMI\b.*\b(?:INSTALLMENT|INSTALMENT|DEBIT|PRINCIPAL|REPAYMENT)\b/i.test(upper)
+      || (isEmiCtx && planLabel !== null)) && (accountKind === 'credit_card' || isEmiCtx)) {
+      return {
+        emi_component: 'principal',
+        emi_plan: planLabel || 'EMI Principal',
+        auto_expense_type: 'EMI Principal Repayment',
+        auto_description: `EMI Principal (${planLabel || 'Card EMI'}) — ${text.slice(0, 65)}`,
+      };
+    }
+
+    if (/\b(LATE\s*PAYMENT\s*FEE|OVERLIMIT\s*FEE|CONVERSION\s*FEE|PROCESSING\s*FEE|FORECLOSURE\s*FEE|PRECLOSURE\s*FEE|ANNUAL\s*FEE|RENEWAL\s*FEE|JOINING\s*FEE|MARKUP\s*FEE|FOREX\s*MARKUP|CURRENCY\s*CONVERSION\s*FEE|CASH\s*ADVANCE\s*FEE|FUEL\s*SURCHARGE|RAILWAY\s*SURCHARGE|PENALTY\s*CHARGES?|CARD\s*CHARGES?)\b/i.test(upper)) {
+      return {
+        emi_component: 'charges',
+        emi_plan: 'Card Fee / Charge',
+        auto_expense_type: 'Bank Charges & Interest',
+        auto_description: `Card Fee / Charge — ${text.slice(0, 70)}`,
+      };
+    }
+
+    return { emi_component: null, emi_plan: null, auto_expense_type: null, auto_description: null };
   }
 
   const LEDGER_HEADERS = [

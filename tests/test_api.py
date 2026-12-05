@@ -552,3 +552,56 @@ def test_bulk_tag_similar_vendor_transactions(client):
 
     rules = client.get("/api/transactions/rules", headers=headers).json()["rules"]
     assert any(r["match_pattern"] == "SHADAB FOOD" and r["default_description"] == "Food for myself" for r in rules)
+
+
+def test_credit_card_emi_detection_and_retroactive_tagging(client):
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "EMI Owner", "email": "emi_owner@test.com", "password": "password123"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+    # Upload a card statement containing Principal, Interest (Extra), Tax (IGST), and Processing Charge + CRED Payment
+    cc_csv = (
+        "HDFC Credit Card Statement - Card XXXX 8899\n"
+        "Date,Narration,Amount,Dr/Cr\n"
+        "01/08/2026,SMARTEMI PRINCIPAL - APPLE INDIA 03/12,4500.00,DR\n"
+        "01/08/2026,SMARTEMI INTEREST 03/12,320.00,DR\n"
+        "01/08/2026,IGST @18% ON EMI INTEREST,57.60,DR\n"
+        "01/08/2026,EMI CONVERSION PROCESSING FEE,199.00,DR\n"
+        "05/08/2026,BBPS CREDIT CARD PAYMENT RECEIVED,5076.60,CR\n"
+    ).encode("utf-8")
+
+    up = client.post(
+        "/api/statements/upload-batch",
+        data={"account_mode": "auto", "auto_create_missing": "true"},
+        files=[("files", ("hdfc_card_8899_emi.csv", cc_csv, "text/csv"))],
+        headers=headers,
+    )
+    assert up.status_code == 201
+
+    sum_cc = client.get("/api/summary?scope=credit_card", headers=headers).json()
+    emi = sum_cc["emi_summary"]
+    assert emi["principal"]["count"] == 1 and emi["principal"]["amount"] == 4500.0
+    assert emi["interest"]["count"] == 1 and emi["interest"]["amount"] == 320.0
+    assert emi["tax"]["count"] == 1 and emi["tax"]["amount"] == 57.6
+    assert emi["charges"]["count"] == 1 and emi["charges"]["amount"] == 199.0
+    assert emi["total_count"] == 4 and emi["total_amount"] == 5076.6
+    assert all(it["tag_status"] == "tagged" for it in emi["items"])
+    assert len(emi["card_repayments"]) == 1
+
+    # Simulate legacy already-imported rows (untagged, no emi_component) and test retroactive detection
+    import app.database as db_mod
+    with db_mod.db_session() as conn:
+        conn.execute("UPDATE transactions SET emi_component = NULL, emi_plan = NULL, tag_status = 'untagged', expense_type = NULL, description = NULL")
+
+    retro = client.post("/api/transactions/auto-detect-emi", json={"auto_tag_untagged": True}, headers=headers)
+    assert retro.status_code == 200
+    rdata = retro.json()
+    assert rdata["detected_count"] == 4
+    assert rdata["tagged_count"] == 4
+
+    after_sum = client.get("/api/summary?scope=credit_card", headers=headers).json()["emi_summary"]
+    assert after_sum["total_amount"] == 5076.6
+    assert after_sum["principal"]["amount"] == 4500.0

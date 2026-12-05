@@ -401,6 +401,39 @@
           </div>
         </div>
 
+        <div id="detail-emi-section" class="card hidden" style="margin-bottom:16px">
+          <div class="card-head" style="flex-wrap:wrap;gap:10px">
+            <div>
+              <h3>Credit Card EMI &amp; Charges Breakdown</h3>
+              <span class="muted small">Auto-detected Principal, Extra (Interest), Tax (GST/IGST), Charges &amp; how paid</span>
+            </div>
+            <button id="btn-detail-auto-detect-emi" class="btn btn-primary btn-xs" type="button">Auto-Detect &amp; Tag EMI</button>
+          </div>
+          <div class="kpi-grid" style="margin-bottom:14px">
+            <div class="kpi-card accent-blue">
+              <span class="kpi-label">EMI Principal</span>
+              <strong id="detail-emi-principal" class="kpi-val">₹0</strong>
+              <span id="detail-emi-principal-sub" class="kpi-sub">0 entries</span>
+            </div>
+            <div class="kpi-card accent-amber">
+              <span class="kpi-label">Extra (Interest)</span>
+              <strong id="detail-emi-interest" class="kpi-val text-amber">₹0</strong>
+              <span id="detail-emi-interest-sub" class="kpi-sub">0 entries</span>
+            </div>
+            <div class="kpi-card accent-purple">
+              <span class="kpi-label">Tax (GST / IGST)</span>
+              <strong id="detail-emi-tax" class="kpi-val">₹0</strong>
+              <span id="detail-emi-tax-sub" class="kpi-sub">0 entries</span>
+            </div>
+            <div class="kpi-card accent-red">
+              <span class="kpi-label">Charges &amp; Fees</span>
+              <strong id="detail-emi-charges" class="kpi-val text-red">₹0</strong>
+              <span id="detail-emi-charges-sub" class="kpi-sub">0 entries</span>
+            </div>
+          </div>
+          <div id="detail-emi-table" class="table-scroll"></div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h3>All Transactions (<span id="detail-txn-count">0</span>)</h3>
@@ -542,6 +575,48 @@
           <div class="card">
             <div class="card-head"><h3>Credit Card Categories</h3></div>
             <div id="cc-expense-table" class="mini-table-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-head" style="flex-wrap:wrap;gap:10px">
+            <div>
+              <h3>Credit Card EMI Breakdown &amp; How They Were Paid</h3>
+              <span class="muted small">Auto-splits Principal, Extra (Interest), Tax (GST/IGST) &amp; Charges — works even on already-imported statements</span>
+            </div>
+            <button id="btn-cc-auto-detect-emi" class="btn btn-primary btn-sm" type="button">Auto-Detect &amp; Tag EMI Now</button>
+          </div>
+          <div class="kpi-grid" style="margin-bottom:14px">
+            <div class="kpi-card accent-blue">
+              <span class="kpi-label">EMI Principal Paid</span>
+              <strong id="cc-emi-principal" class="kpi-val">₹0</strong>
+              <span id="cc-emi-principal-sub" class="kpi-sub">0 installments</span>
+            </div>
+            <div class="kpi-card accent-amber">
+              <span class="kpi-label">Extra (Interest)</span>
+              <strong id="cc-emi-interest" class="kpi-val text-amber">₹0</strong>
+              <span id="cc-emi-interest-sub" class="kpi-sub">0 entries</span>
+            </div>
+            <div class="kpi-card accent-purple">
+              <span class="kpi-label">Tax (GST / IGST)</span>
+              <strong id="cc-emi-tax" class="kpi-val">₹0</strong>
+              <span id="cc-emi-tax-sub" class="kpi-sub">0 tax entries</span>
+            </div>
+            <div class="kpi-card accent-red">
+              <span class="kpi-label">Card Charges &amp; Fees</span>
+              <strong id="cc-emi-charges" class="kpi-val text-red">₹0</strong>
+              <span id="cc-emi-charges-sub" class="kpi-sub">0 fee entries</span>
+            </div>
+          </div>
+          <div class="two-col-grid">
+            <div>
+              <h4 style="margin:0 0 8px 0;font-size:13.5px">EMI &amp; Charges Entries</h4>
+              <div id="cc-emi-table" class="mini-table-wrap"></div>
+            </div>
+            <div>
+              <h4 style="margin:0 0 8px 0;font-size:13.5px">How Credit Cards &amp; EMIs Were Paid</h4>
+              <div id="cc-how-paid-table" class="mini-table-wrap"></div>
+            </div>
           </div>
         </div>
 

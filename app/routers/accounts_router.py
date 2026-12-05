@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from app.auth import require_authorized_user, user_can_access_account
 from app.config import STATEMENTS_DIR
 from app.database import db_session, log_audit, row_to_dict, utc_now_iso
-from app.parser import detect_statement_source_signals, parse_bank_statement
+from app.parser import detect_emi_details, detect_statement_source_signals, parse_bank_statement
 from app.summary import build_summary
 
 router = APIRouter(prefix="/api", tags=["accounts-and-statements"])
@@ -653,6 +653,37 @@ def _store_and_insert_statement(
 
         init_class = "transfer" if txn.get("is_cc_bill_payment") else base_default_class
 
+        emi_info = detect_emi_details(raw_narration, source_kind)
+        emi_comp = txn.get("emi_component") or emi_info.get("emi_component")
+        emi_plan = txn.get("emi_plan") or emi_info.get("emi_plan")
+
+        init_status = "untagged"
+        init_exp_type = None
+        init_desc = None
+        init_cid = None
+        init_cname = None
+        init_tagged_by = None
+        init_tagged_at = None
+
+        if emi_comp and init_class != "transfer":
+            init_status = "tagged"
+            init_exp_type = txn.get("auto_expense_type") or emi_info.get("auto_expense_type")
+            init_desc = txn.get("auto_description") or emi_info.get("auto_description")
+            init_tagged_by = user["id"]
+            init_tagged_at = now
+            if init_class == "personal":
+                init_cname = "Personal"
+            else:
+                def_cid = account.get("default_company_id")
+                if not def_cid:
+                    co = conn.execute("SELECT id, name FROM companies WHERE is_active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+                    if co:
+                        def_cid, init_cname = co["id"], co["name"]
+                else:
+                    co = conn.execute("SELECT name FROM companies WHERE id = ?", (def_cid,)).fetchone()
+                    init_cname = co["name"] if co else None
+                init_cid = def_cid
+
         conn.execute(
             """
             INSERT INTO transactions (
@@ -661,9 +692,11 @@ def _store_and_insert_statement(
                 direction, amount, original_currency, original_amount, exchange_rate,
                 closing_balance, reference_no, upi_id,
                 extracted_payee, detected_mode, extra_metadata_json, dedup_hash,
-                tag_status, classification, payment_mode, created_at
+                tag_status, classification, company_id, company_name,
+                expense_type, description, payment_mode,
+                emi_component, emi_plan, tagged_by, tagged_at, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untagged', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 statement_id,
@@ -685,8 +718,17 @@ def _store_and_insert_statement(
                 txn.get("detected_mode"),
                 txn.get("extra_metadata_json") or "{}",
                 dedup_hash,
+                init_status,
                 init_class,
+                init_cid,
+                init_cname,
+                init_exp_type,
+                init_desc,
                 suggested_mode,
+                emi_comp,
+                emi_plan,
+                init_tagged_by,
+                init_tagged_at,
                 now,
             ),
         )

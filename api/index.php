@@ -274,6 +274,8 @@ function init_schema(PDO $pdo): void {
             tagged_at TEXT,
             synced_to_sheet INTEGER NOT NULL DEFAULT 0,
             synced_at TEXT,
+            emi_component TEXT,
+            emi_plan TEXT,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS tagging_rules (
@@ -317,6 +319,8 @@ function init_schema(PDO $pdo): void {
         ['Equipment & Assets', 'expense'],
         ['Taxes / GST / Compliance', 'expense'],
         ['Bank Charges & Interest', 'expense'],
+        ['EMI Principal Repayment', 'expense'],
+        ['EMI Interest / Extra', 'expense'],
         ['Client Receipt / Revenue', 'income'],
         ['Capital / Loan / Refund', 'income'],
         ['Personal Expense', 'personal'],
@@ -352,6 +356,70 @@ function init_schema(PDO $pdo): void {
         ->execute([DEFAULT_SPREADSHEET_ID]);
     $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'apps_script_url' AND (value IS NULL OR TRIM(value) = '')")
         ->execute([DEFAULT_APPS_SCRIPT_URL]);
+
+    // Safe column migrations for existing Hostinger SQLite databases
+    $txnCols = [];
+    foreach ($pdo->query('PRAGMA table_info(transactions)')->fetchAll() as $ci) $txnCols[$ci['name']] = true;
+    if (!isset($txnCols['emi_component'])) $pdo->exec('ALTER TABLE transactions ADD COLUMN emi_component TEXT');
+    if (!isset($txnCols['emi_plan'])) $pdo->exec('ALTER TABLE transactions ADD COLUMN emi_plan TEXT');
+}
+
+function detect_emi_details_php(string $narration, string $account_kind = 'bank_account'): array {
+    $text = trim((string)preg_replace('/\s+/', ' ', $narration));
+    $upper = strtoupper($text);
+    if ($text === '') {
+        return ['emi_component' => null, 'emi_plan' => null, 'auto_expense_type' => null, 'auto_description' => null];
+    }
+
+    $plan_label = null;
+    if (preg_match('/\b(?:INST(?:ALL?MENT)?|EMI)?\s*[-:#]?\s*(\d{1,2})\s*(?:\/|OF)\s*(\d{1,2})\b/i', $upper, $m)) {
+        $plan_label = 'EMI ' . $m[1] . '/' . $m[2];
+    }
+    $is_emi_ctx = (bool)preg_match('/\b(SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD|EMI)\b/i', $upper);
+
+    if (preg_match('/\b(IGST|CGST|SGST|UTGST|SERVICE\s*TAX)\b|\bGST\s*(?:@|ON\b|CHARGES?|AMOUNT|FEE)|\bON\s+(?:EMI|INT(?:EREST)?|MARKUP|FEE)\b.*\bGST\b|\bTAX\s+ON\s+(?:EMI|INTEREST)\b/i', $upper)) {
+        if ($account_kind === 'credit_card' || $is_emi_ctx || preg_match('/\b(IGST|CGST|SGST|INTEREST|MARKUP|FEE)\b/i', $upper)) {
+            return [
+                'emi_component' => 'tax',
+                'emi_plan' => $plan_label ?: 'GST / IGST',
+                'auto_expense_type' => 'Taxes / GST / Compliance',
+                'auto_description' => 'Tax / GST on Card EMI — ' . substr($text, 0, 70),
+            ];
+        }
+    }
+
+    if (strpos($upper, "INT'L") === false && strpos($upper, 'INTL ') === false &&
+        preg_match('/\b(?:INT(?:EREST)?\s*(?:AMT|AMOUNT|COMPONENT|CHARGES?|ON\s*EMI)|FINANCE\s*CHARGES?)\b|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|LOAN\s*ON\s*CARD|EMI)\b.*\bINT(?:EREST)?\b/i', $upper)) {
+        return [
+            'emi_component' => 'interest',
+            'emi_plan' => $plan_label ?: 'EMI Interest',
+            'auto_expense_type' => 'EMI Interest / Extra',
+            'auto_description' => 'EMI Extra / Interest (' . ($plan_label ?: 'Card') . ') — ' . substr($text, 0, 65),
+        ];
+    }
+
+    if (preg_match('/\b(?:PRIN(?:CIPAL)?\s*(?:AMT|AMOUNT|COMPONENT)?)\b|(?:SMARTEMI|INSTANT\s*EMI|FLEXIPAY|MERCHANT\s*EMI|OFFUS\s*EMI|IPAY\s*EMI|EASYEMI|LOAN\s*ON\s*CARD)\b|\bEMI\b.*\b(?:INSTALLMENT|INSTALMENT|DEBIT|PRINCIPAL|REPAYMENT)\b/i', $upper)
+        || ($is_emi_ctx && $plan_label !== null)) {
+        if ($account_kind === 'credit_card' || $is_emi_ctx) {
+            return [
+                'emi_component' => 'principal',
+                'emi_plan' => $plan_label ?: 'EMI Principal',
+                'auto_expense_type' => 'EMI Principal Repayment',
+                'auto_description' => 'EMI Principal (' . ($plan_label ?: 'Card EMI') . ') — ' . substr($text, 0, 65),
+            ];
+        }
+    }
+
+    if (preg_match('/\b(LATE\s*PAYMENT\s*FEE|OVERLIMIT\s*FEE|CONVERSION\s*FEE|PROCESSING\s*FEE|FORECLOSURE\s*FEE|PRECLOSURE\s*FEE|ANNUAL\s*FEE|RENEWAL\s*FEE|JOINING\s*FEE|MARKUP\s*FEE|FOREX\s*MARKUP|CURRENCY\s*CONVERSION\s*FEE|CASH\s*ADVANCE\s*FEE|FUEL\s*SURCHARGE|RAILWAY\s*SURCHARGE|PENALTY\s*CHARGES?|CARD\s*CHARGES?)\b/i', $upper)) {
+        return [
+            'emi_component' => 'charges',
+            'emi_plan' => 'Card Fee / Charge',
+            'auto_expense_type' => 'Bank Charges & Interest',
+            'auto_description' => 'Card Fee / Charge — ' . substr($text, 0, 70),
+        ];
+    }
+
+    return ['emi_component' => null, 'emi_plan' => null, 'auto_expense_type' => null, 'auto_description' => null];
 }
 
 function backup_table_names(): array {
@@ -621,11 +689,67 @@ function build_summary_data(PDO $pdo, array $filters, ?array $allowed_accounts):
 
     $cc_bills = $q("
         SELECT t.id, t.txn_date, t.amount, t.raw_narration, t.description, t.payment_mode,
-               b.account_name, b.bank_name, b.account_kind
+               t.direction, t.classification, b.account_name, b.bank_name, b.account_kind
         FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id
-        WHERE $where AND t.direction = 'DEBIT' AND t.classification = 'transfer'
-        ORDER BY t.txn_date DESC, t.id DESC LIMIT 50
+        WHERE $where AND (
+            (t.direction = 'DEBIT' AND t.classification = 'transfer')
+            OR (b.account_kind = 'credit_card' AND t.direction = 'CREDIT' AND (
+                UPPER(t.raw_narration) LIKE '%PAYMENT%' OR UPPER(t.raw_narration) LIKE '%CRED%'
+                OR UPPER(t.raw_narration) LIKE '%BBPS%' OR UPPER(t.raw_narration) LIKE '%AUTOPAY%'
+                OR UPPER(t.raw_narration) LIKE '%BILLDESK%' OR t.classification = 'transfer'
+            ))
+        )
+        ORDER BY t.txn_date DESC, t.id DESC LIMIT 80
     ");
+
+    $card_repayments = $cc_bills;
+    if ($scope === 'credit_card') {
+        $card_repayments = $pdo->query("
+            SELECT t.id, t.txn_date, t.amount, t.raw_narration, t.description, t.payment_mode,
+                   t.direction, t.classification, b.account_name, b.bank_name, b.account_kind
+            FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id
+            WHERE (t.direction = 'DEBIT' AND t.classification = 'transfer')
+               OR (b.account_kind = 'credit_card' AND t.direction = 'CREDIT' AND (
+                    UPPER(t.raw_narration) LIKE '%PAYMENT%' OR UPPER(t.raw_narration) LIKE '%CRED%'
+                    OR UPPER(t.raw_narration) LIKE '%BBPS%' OR UPPER(t.raw_narration) LIKE '%AUTOPAY%'
+                    OR t.classification = 'transfer'
+               ))
+            ORDER BY t.txn_date DESC, t.id DESC LIMIT 80
+        ")->fetchAll();
+    }
+
+    $emi_rows = $q("
+        SELECT t.id, t.txn_date, t.amount, t.direction, t.raw_narration, t.description,
+               t.expense_type, t.classification, t.tag_status, t.emi_component, t.emi_plan,
+               t.bank_account_id, b.account_name, b.bank_name, b.account_kind
+        FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id
+        WHERE $where AND t.emi_component IN ('principal', 'interest', 'tax', 'charges')
+        ORDER BY t.txn_date DESC, t.id DESC LIMIT 250
+    ");
+
+    $emi_buckets = [
+        'principal' => ['count' => 0, 'amount' => 0.0],
+        'interest' => ['count' => 0, 'amount' => 0.0],
+        'tax' => ['count' => 0, 'amount' => 0.0],
+        'charges' => ['count' => 0, 'amount' => 0.0],
+    ];
+    foreach ($emi_rows as $er) {
+        $c = $er['emi_component'] ?? '';
+        if (isset($emi_buckets[$c]) && ($er['direction'] ?? '') === 'DEBIT') {
+            $emi_buckets[$c]['count']++;
+            $emi_buckets[$c]['amount'] = round($emi_buckets[$c]['amount'] + (float)($er['amount'] ?? 0), 2);
+        }
+    }
+    $emi_summary = [
+        'principal' => $emi_buckets['principal'],
+        'interest' => $emi_buckets['interest'],
+        'tax' => $emi_buckets['tax'],
+        'charges' => $emi_buckets['charges'],
+        'total_count' => $emi_buckets['principal']['count'] + $emi_buckets['interest']['count'] + $emi_buckets['tax']['count'] + $emi_buckets['charges']['count'],
+        'total_amount' => round($emi_buckets['principal']['amount'] + $emi_buckets['interest']['amount'] + $emi_buckets['tax']['amount'] + $emi_buckets['charges']['amount'], 2),
+        'items' => $emi_rows,
+        'card_repayments' => $card_repayments,
+    ];
 
     return [
         'overview' => $overview,
@@ -638,6 +762,7 @@ function build_summary_data(PDO $pdo, array $filters, ?array $allowed_accounts):
         'by_account' => $by_account,
         'by_card' => $by_card,
         'cc_bill_payments' => $cc_bills,
+        'emi_summary' => $emi_summary,
     ];
 }
 
@@ -1246,12 +1371,41 @@ try {
                 elseif ($skind === 'paytm' && $sugg_mode === 'Other') $sugg_mode = 'UPI';
                 $init_cls = !empty($t['is_cc_bill_payment']) ? 'transfer' : $base_cls;
 
-                $pdo->prepare('INSERT INTO transactions (statement_id, bank_account_id, source_kind, merged_sources, txn_date, value_date, raw_narration, direction, amount, original_currency, original_amount, exchange_rate, closing_balance, reference_no, upi_id, extracted_payee, detected_mode, extra_metadata_json, dedup_hash, tag_status, classification, payment_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                $emi_info = detect_emi_details_php($nar, $skind);
+                $emi_comp = $t['emi_component'] ?? $emi_info['emi_component'];
+                $emi_plan = $t['emi_plan'] ?? $emi_info['emi_plan'];
+
+                $init_status = 'untagged';
+                $init_exp_type = null; $init_desc = null; $init_cid = null; $init_cname = null; $init_tby = null; $init_tat = null;
+                if ($emi_comp && $init_cls !== 'transfer') {
+                    $init_status = 'tagged';
+                    $init_exp_type = $t['auto_expense_type'] ?? $emi_info['auto_expense_type'];
+                    $init_desc = $t['auto_description'] ?? $emi_info['auto_description'];
+                    $init_tby = $user['id'];
+                    $init_tat = $now;
+                    if ($init_cls === 'personal') {
+                        $init_cname = 'Personal';
+                    } else {
+                        $init_cid = !empty($account['default_company_id']) ? (int)$account['default_company_id'] : null;
+                        if (!$init_cid) {
+                            $co = $pdo->query('SELECT id, name FROM companies WHERE is_active = 1 ORDER BY id ASC LIMIT 1')->fetch();
+                            if ($co) { $init_cid = (int)$co['id']; $init_cname = $co['name']; }
+                        } else {
+                            $cs = $pdo->prepare('SELECT name FROM companies WHERE id = ?');
+                            $cs->execute([$init_cid]);
+                            $init_cname = ($cs->fetch()['name'] ?? null);
+                        }
+                    }
+                }
+
+                $pdo->prepare('INSERT INTO transactions (statement_id, bank_account_id, source_kind, merged_sources, txn_date, value_date, raw_narration, direction, amount, original_currency, original_amount, exchange_rate, closing_balance, reference_no, upi_id, extracted_payee, detected_mode, extra_metadata_json, dedup_hash, tag_status, classification, company_id, company_name, expense_type, description, payment_mode, emi_component, emi_plan, tagged_by, tagged_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
                     ->execute([
                         $sid, $aid, $skind, $skind, $dt, $t['value_date'] ?? null, $nar, $dir, $amt,
                         $t['original_currency'] ?? 'INR', $t['original_amount'] ?? $amt, $t['exchange_rate'] ?? 1.0,
                         $t['closing_balance'] ?? null, $ref ?: null, $t['upi_id'] ?? null, $t['extracted_payee'] ?? null,
-                        $t['detected_mode'] ?? null, $t['extra_metadata_json'] ?? '{}', $dedup, 'untagged', $init_cls, $sugg_mode, $now,
+                        $t['detected_mode'] ?? null, $t['extra_metadata_json'] ?? '{}', $dedup,
+                        $init_status, $init_cls, $init_cid, $init_cname, $init_exp_type, $init_desc,
+                        $sugg_mode, $emi_comp, $emi_plan, $init_tby, $init_tat, $now,
                     ]);
                 $imp++;
             }
@@ -1344,6 +1498,59 @@ try {
         require_user($pdo, $secret, true, false);
         $pdo->prepare('DELETE FROM tagging_rules WHERE id = ?')->execute([(int)$m[1]]);
         json_out(['ok' => true]);
+    }
+
+    if ($method === 'POST' && $route === '/transactions/auto-detect-emi') {
+        $user = require_user($pdo, $secret, true, false);
+        $b = get_json_body();
+        $target_aid = !empty($b['bank_account_id']) ? (int)$b['bank_account_id'] : null;
+        $auto_tag = !array_key_exists('auto_tag_untagged', $b) || !empty($b['auto_tag_untagged']);
+        if ($target_aid !== null && !can_access_account($user, $target_aid)) json_err('Access denied.', 403);
+
+        $clauses = ['1=1']; $params = [];
+        if ($target_aid !== null) { $clauses[] = 't.bank_account_id = ?'; $params[] = $target_aid; }
+        $st = $pdo->prepare('SELECT t.*, b.account_kind, b.account_scope, b.default_company_id FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id WHERE ' . implode(' AND ', $clauses));
+        $st->execute($params);
+        $rows = $st->fetchAll();
+
+        $first_co = $pdo->query('SELECT id, name FROM companies WHERE is_active = 1 ORDER BY id ASC LIMIT 1')->fetch();
+        $now = utc_now();
+        $scanned = 0; $detected = 0; $tagged = 0;
+
+        $upTagSt = $pdo->prepare("UPDATE transactions SET emi_component=?, emi_plan=?, tag_status='tagged', classification=?, company_id=?, company_name=?, expense_type=COALESCE(NULLIF(expense_type,''), ?), description=COALESCE(NULLIF(description,''), ?), payment_mode=?, tagged_by=COALESCE(tagged_by, ?), tagged_at=COALESCE(tagged_at, ?), synced_to_sheet=0 WHERE id=?");
+        $upEmiOnly = $pdo->prepare('UPDATE transactions SET emi_component=?, emi_plan=? WHERE id=?');
+
+        foreach ($rows as $row) {
+            if (!can_access_account($user, (int)$row['bank_account_id'])) continue;
+            $scanned++;
+            $info = detect_emi_details_php((string)($row['raw_narration'] ?? ''), (string)($row['account_kind'] ?? 'bank_account'));
+            $comp = $info['emi_component'];
+            if (!$comp) continue;
+            $detected++;
+            $plan = $info['emi_plan'];
+
+            if ($auto_tag && ($row['tag_status'] ?? '') !== 'tagged' && ($row['classification'] ?? '') !== 'transfer') {
+                $cls = ($row['account_scope'] ?? '') === 'personal' ? 'personal' : ($row['classification'] ?: 'company_expense');
+                $cid = $row['company_id'] ? (int)$row['company_id'] : null;
+                $cname = $row['company_name'] ?: null;
+                if ($cls === 'personal') { $cid = null; $cname = 'Personal'; }
+                elseif (!$cid) {
+                    $cid = !empty($row['default_company_id']) ? (int)$row['default_company_id'] : ($first_co ? (int)$first_co['id'] : null);
+                    if ($cid) {
+                        $cs = $pdo->prepare('SELECT name FROM companies WHERE id = ?');
+                        $cs->execute([$cid]);
+                        $cname = ($cs->fetch()['name'] ?? null);
+                    }
+                }
+                $new_mode = ($row['account_kind'] === 'credit_card') ? 'Card' : ($row['payment_mode'] ?: 'Card');
+                $upTagSt->execute([$comp, $plan, $cls, $cid, $cname, $info['auto_expense_type'], $info['auto_description'], $new_mode, $user['id'], $now, $row['id']]);
+                $tagged++;
+            } else {
+                $upEmiOnly->execute([$comp, $plan, $row['id']]);
+            }
+        }
+        log_audit($pdo, $user['id'], $user['email'], 'emi_auto_detected', "scanned=$scanned, detected=$detected, tagged=$tagged");
+        json_out(['ok' => true, 'scanned_count' => $scanned, 'detected_count' => $detected, 'tagged_count' => $tagged]);
     }
 
     if ($method === 'POST' && $route === '/transactions/bulk-tag') {

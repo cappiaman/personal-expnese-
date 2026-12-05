@@ -149,6 +149,8 @@ def init_db() -> None:
                 tagged_at TEXT,
                 synced_to_sheet INTEGER NOT NULL DEFAULT 0,
                 synced_at TEXT,
+                emi_component TEXT,
+                emi_plan TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -201,6 +203,8 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
         ("transactions", "original_currency", "TEXT NOT NULL DEFAULT 'INR'"),
         ("transactions", "original_amount", "REAL"),
         ("transactions", "exchange_rate", "REAL DEFAULT 1.0"),
+        ("transactions", "emi_component", "TEXT"),
+        ("transactions", "emi_plan", "TEXT"),
     ]
     for table, col, col_def in migrations:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -225,6 +229,8 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
         ("Equipment & Assets", "expense"),
         ("Taxes / GST / Compliance", "expense"),
         ("Bank Charges & Interest", "expense"),
+        ("EMI Principal Repayment", "expense"),
+        ("EMI Interest / Extra", "expense"),
         ("Client Receipt / Revenue", "income"),
         ("Capital / Loan / Refund", "income"),
         ("Personal Expense", "personal"),
