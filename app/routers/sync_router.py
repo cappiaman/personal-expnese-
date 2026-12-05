@@ -6,7 +6,13 @@ from pydantic import BaseModel
 
 from app.auth import require_admin, require_authorized_user
 from app.database import db_session, get_settings_dict, log_audit
-from app.google_sync import apply_parsed_excel_rows, build_clean_excel_bytes, import_edited_excel, sync_to_google
+from app.google_sync import (
+    apply_parsed_excel_rows,
+    build_clean_excel_bytes,
+    import_edited_excel,
+    restore_from_google,
+    sync_to_google,
+)
 from app.pdf_export import build_ca_pdf_bytes
 from app.summary import build_summary
 
@@ -187,3 +193,14 @@ def test_google_connection(admin=Depends(require_admin)):
         return {"ok": True, "message": "Service Account JSON is saved. Run Sync Now to verify Drive/Sheet permissions."}
 
     raise HTTPException(status_code=400, detail="Google Sync is currently disabled.")
+
+
+@router.post("/sync/restore-from-google")
+def restore_workspace_from_google(admin=Depends(require_admin)):
+    with db_session() as conn:
+        try:
+            res = restore_from_google(conn)
+            log_audit(conn, admin["id"], admin["email"], "google_restore", str(res.get("restored", {}))[:200])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res

@@ -126,6 +126,7 @@ async function detectBackendRuntime() {
     if (res.ok) {
       const data = await res.json();
       if (data && data.runtime) state.backendRuntime = data.runtime;
+      state.health = data || {};
     }
   } catch {
     // ignore health probe failures here; caller handles connectivity
@@ -1296,16 +1297,40 @@ function extractGoogleId(input) {
 async function loadAdminSettings() {
   const [setRes, gsRes] = await Promise.all([api('/api/admin/settings'), api('/api/admin/apps-script')]);
   const s = setRes.settings || {};
+  const folderId = s.google_drive_folder_id || '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI';
   $('set-org-name').value = s.organization_name || 'AccountsFlow';
   $('set-currency').value = s.currency_symbol || '₹';
   $('set-sync-mode').value = s.google_sync_mode || 'apps_script';
-  $('set-folder-id').value = s.google_drive_folder_id || '';
+  $('set-folder-id').value = folderId;
   $('set-sheet-id').value = s.google_spreadsheet_id || '';
   $('set-script-url').value = s.apps_script_url || '';
   $('set-script-secret').value = s.apps_script_secret || '';
   $('set-sa-json').value = s.service_account_json || '';
   toggleSyncModeFields();
   $('apps-script-code').textContent = gsRes.code || '';
+
+  if ($('btn-open-drive-folder') && folderId) {
+    $('btn-open-drive-folder').href = `https://drive.google.com/drive/folders/${folderId}`;
+  }
+  if ($('btn-open-google-sheet')) {
+    const sid = (s.google_spreadsheet_id || '').trim();
+    $('btn-open-google-sheet').classList.toggle('hidden', !sid);
+    if (sid) $('btn-open-google-sheet').href = `https://docs.google.com/spreadsheets/d/${sid}`;
+  }
+  if ($('storage-mode-badge')) {
+    const h = state.health || {};
+    const mode = h.storage_mode || (state.backendRuntime === 'php' ? 'php' : 'local_python');
+    const isPersistent = mode.includes('persistent') || mode === 'env_custom';
+    $('storage-mode-badge').textContent = isPersistent
+      ? 'Persistent (Deploy-Safe)'
+      : state.backendRuntime === 'php'
+      ? 'Local public_html (Use Drive/JSON Backup)'
+      : 'Local Python SQLite';
+    $('storage-mode-badge').className = `badge ${isPersistent ? 'badge-green' : 'badge-amber'}`;
+    if ($('storage-mode-desc') && h.storage_dir) {
+      $('storage-mode-desc').textContent = `Active storage directory: ${h.storage_dir}. Connected Drive Folder: ${folderId}.`;
+    }
+  }
 }
 
 function toggleSyncModeFields() {
@@ -1364,10 +1389,11 @@ async function loadAdminAudit() {
 /* ================= GOOGLE SYNC, CA EXCEL, CA PDF, RE-UPLOAD ================= */
 async function syncGoogleNow() {
   try {
-    toast('Syncing clean data and bills to Google Drive & Sheets...');
+    toast('Syncing clean data, bills & cloud backup to Google Drive & Sheets...');
     const res = await api('/api/sync/google', { method: 'POST' });
     toast(res.message || 'Synced to Google Drive & Sheets!', 'success');
     await loadWorkspaceData();
+    if (state.user && state.user.role === 'admin') await loadAdminSettings();
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -1390,11 +1416,13 @@ async function downloadExport(endpoint, filename, statementId = null, bankAccoun
         api('/api/accounts'),
       ]);
       const orgName = (state.meta && state.meta.organization_name) || 'AccountsFlow';
+      const txnList = txns.transactions || txns.items || [];
+      const accList = accRes.accounts || accRes.items || state.accounts || [];
       if (endpoint.includes('export-excel')) {
-        window.AccountsFlowClient.exportCaExcelClient(txns.items || [], summary, accRes.items || state.accounts || [], orgName);
+        window.AccountsFlowClient.exportCaExcelClient(txnList, summary, accList, orgName);
         toast('Generated CA Excel report (.xlsx)', 'success');
       } else {
-        window.AccountsFlowClient.exportCaPdfClient(txns.items || [], summary, orgName);
+        window.AccountsFlowClient.exportCaPdfClient(txnList, summary, orgName);
         toast('Generated CA PDF report (.pdf)', 'success');
       }
       return;
@@ -1982,6 +2010,66 @@ function bindEvents() {
   });
 
   $('btn-admin-sync-now').addEventListener('click', syncGoogleNow);
+
+  if ($('btn-download-json-backup')) {
+    $('btn-download-json-backup').addEventListener('click', async () => {
+      try {
+        const resp = await fetch(`${getApiBaseUrl()}/api/admin/backup-json`, {
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        if (!resp.ok) throw new Error('Backup download failed');
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `AccountsFlow_Full_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        toast('Downloaded full workspace JSON backup', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
+
+  if ($('restore-json-input')) {
+    $('restore-json-input').addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!f) return;
+      if (!confirm(`Restore workspace data from '${f.name}'? Existing matching IDs will be updated cleanly.`)) return;
+      try {
+        const text = await f.text();
+        const parsed = JSON.parse(text);
+        const res = await api('/api/admin/restore-json', {
+          method: 'POST',
+          body: JSON.stringify(parsed),
+        });
+        const total = Object.values(res.restored || {}).reduce((a, b) => a + Number(b || 0), 0);
+        toast(`Restored ${total} records from JSON backup!`, 'success');
+        await loadWorkspaceData();
+        await loadAdminSettings();
+      } catch (err) {
+        toast(`Restore failed: ${err.message}`, 'error');
+      }
+    });
+  }
+
+  if ($('btn-restore-google')) {
+    $('btn-restore-google').addEventListener('click', async () => {
+      if (!confirm('Pull latest AccountsFlow_Full_Backup.json from your connected Google Drive folder?')) return;
+      try {
+        const res = await api('/api/sync/restore-from-google', { method: 'POST' });
+        const total = Object.values(res.restored || {}).reduce((a, b) => a + Number(b || 0), 0);
+        toast(`Restored ${total} records from Google Drive backup!`, 'success');
+        await loadWorkspaceData();
+        await loadAdminSettings();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
+
   $('btn-during-excel').addEventListener('click', () => window.downloadExcelNow(state.currentStatementFilter));
   $('btn-during-pdf').addEventListener('click', () => window.downloadPdfNow(state.currentStatementFilter));
 }

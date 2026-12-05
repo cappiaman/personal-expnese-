@@ -1,10 +1,13 @@
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from app.config import DB_PATH
+
+DEFAULT_DRIVE_FOLDER_ID = "1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI"
 
 
 def utc_now_iso() -> str:
@@ -249,7 +252,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
         "organization_name": "Company Accounts Hub",
         "currency_symbol": "₹",
         "google_sync_mode": os.getenv("GOOGLE_SYNC_MODE", "apps_script"),
-        "google_drive_folder_id": os.getenv("GOOGLE_DRIVE_FOLDER_ID", ""),
+        "google_drive_folder_id": os.getenv("GOOGLE_DRIVE_FOLDER_ID", DEFAULT_DRIVE_FOLDER_ID),
         "google_spreadsheet_id": os.getenv("GOOGLE_SPREADSHEET_ID", ""),
         "apps_script_url": os.getenv("GOOGLE_APPS_SCRIPT_URL", ""),
         "apps_script_secret": os.getenv("GOOGLE_APPS_SCRIPT_SECRET", ""),
@@ -262,6 +265,10 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
             (key, value),
         )
+    conn.execute(
+        "UPDATE app_settings SET value = ? WHERE key = 'google_drive_folder_id' AND (value IS NULL OR TRIM(value) = '')",
+        (DEFAULT_DRIVE_FOLDER_ID,),
+    )
 
 
 def log_audit(
@@ -286,3 +293,66 @@ def row_to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     return dict(row)
+
+
+BACKUP_TABLES: List[str] = [
+    "users",
+    "companies",
+    "projects",
+    "expense_types",
+    "bank_accounts",
+    "statements",
+    "transactions",
+    "tagging_rules",
+    "app_settings",
+]
+
+
+def export_backup_snapshot(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Export all tables needed to reconstruct the full AccountsFlow workspace."""
+    tables: Dict[str, List[Dict[str, Any]]] = {}
+    for tbl in BACKUP_TABLES:
+        rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+        tables[tbl] = [dict(r) for r in rows]
+    return {
+        "schema_version": 1,
+        "exported_at": utc_now_iso(),
+        "tables": tables,
+    }
+
+
+def restore_backup_snapshot(conn: sqlite3.Connection, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """Restore workspace records from an exported snapshot dict cleanly."""
+    tables_data = snapshot.get("tables") if isinstance(snapshot, dict) else None
+    if not isinstance(tables_data, dict):
+        raise ValueError("Invalid backup snapshot format: missing 'tables'.")
+
+    restored_counts: Dict[str, int] = {}
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        for tbl in BACKUP_TABLES:
+            rows = tables_data.get(tbl)
+            if not isinstance(rows, list) or not rows:
+                restored_counts[tbl] = 0
+                continue
+            valid_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            inserted = 0
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                cols = [c for c in item.keys() if c in valid_cols]
+                if not cols:
+                    continue
+                placeholders = ", ".join(["?"] * len(cols))
+                col_sql = ", ".join(cols)
+                verb = "INSERT OR REPLACE" if tbl in ("users", "app_settings", "bank_accounts", "statements", "transactions", "companies", "projects", "expense_types", "tagging_rules") else "INSERT OR IGNORE"
+                conn.execute(
+                    f"{verb} INTO {tbl} ({col_sql}) VALUES ({placeholders})",
+                    [item[c] for c in cols],
+                )
+                inserted += 1
+            restored_counts[tbl] = inserted
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    return {"ok": True, "restored": restored_counts}

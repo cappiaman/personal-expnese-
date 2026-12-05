@@ -1033,6 +1033,26 @@
         </div>
 
         <div id="admintab-google" class="admintab hidden">
+          <div class="card" style="margin-bottom:16px">
+            <div class="card-head">
+              <h3>Deploy-Safe Data Persistence &amp; Full Backup</h3>
+              <span id="storage-mode-badge" class="badge badge-green">Checking storage...</span>
+            </div>
+            <p id="storage-mode-desc" class="muted small">
+              On Hostinger, your SQLite database and uploads are stored outside the Git deploy directory whenever allowed so updates never erase your data, and every Google Sync saves a full restoreable cloud backup inside your Google Drive folder.
+            </p>
+            <div class="row-gap" style="flex-wrap:wrap">
+              <button id="btn-download-json-backup" class="btn btn-secondary btn-sm" type="button">Download Full JSON Backup</button>
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
+                Restore JSON Backup File
+                <input id="restore-json-input" type="file" accept=".json,application/json" style="display:none" />
+              </label>
+              <button id="btn-restore-google" class="btn btn-secondary btn-sm" type="button">Restore Latest from Google Drive</button>
+              <a id="btn-open-drive-folder" class="btn btn-ghost btn-sm" href="https://drive.google.com/drive/folders/1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI" target="_blank" rel="noopener">Open Drive Folder ↗</a>
+              <a id="btn-open-google-sheet" class="btn btn-ghost btn-sm hidden" href="#" target="_blank" rel="noopener">Open Google Sheet ↗</a>
+            </div>
+          </div>
+
           <div class="two-col-grid">
             <div class="card">
               <div class="card-head">
@@ -1052,18 +1072,18 @@
                 <div>
                   <label>Sync Method</label>
                   <select id="set-sync-mode">
-                    <option value="apps_script">Google Apps Script Web App (Easiest - No Cloud Console needed)</option>
+                    <option value="apps_script">Google Apps Script Web App (Easiest - Auto-creates Sheet inside your Drive folder)</option>
                     <option value="service_account">Google Service Account JSON (Direct API)</option>
                     <option value="disabled">Disabled (Local Excel/PDF Export Only)</option>
                   </select>
                 </div>
                 <div>
-                  <label>Google Drive Folder ID (or paste full folder URL)</label>
-                  <input id="set-folder-id" type="text" placeholder="e.g. 1AbCDeFgHiJkLmNoPqRsTuVwXyZ" />
+                  <label>Google Drive Folder ID (Pre-connected)</label>
+                  <input id="set-folder-id" type="text" value="1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI" placeholder="1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI" />
                 </div>
                 <div>
-                  <label>Google Spreadsheet ID (or paste full sheet URL)</label>
-                  <input id="set-sheet-id" type="text" placeholder="e.g. 1XyZaBcDeFgHiJkLmNoPqRsTuVw" />
+                  <label>Google Spreadsheet ID (Optional — auto-created in Drive folder on first sync if blank)</label>
+                  <input id="set-sheet-id" type="text" placeholder="Leave blank to auto-create 'AccountsFlow Master Ledger' in Drive folder" />
                 </div>
                 <div id="apps-script-fields" class="stack-sm">
                   <div>

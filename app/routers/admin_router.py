@@ -1,11 +1,19 @@
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 from app.auth import require_admin, require_authorized_user
-from app.database import db_session, get_settings_dict, log_audit, row_to_dict, utc_now_iso
+from app.database import (
+    db_session,
+    export_backup_snapshot,
+    get_settings_dict,
+    log_audit,
+    restore_backup_snapshot,
+    row_to_dict,
+    utc_now_iso,
+)
 
 router = APIRouter(prefix="/api", tags=["admin-and-meta"])
 
@@ -205,3 +213,32 @@ def get_audit_logs(limit: int = 100, admin=Depends(require_admin)):
             (min(max(limit, 1), 300),),
         ).fetchall()
     return {"logs": [dict(r) for r in rows]}
+
+
+@router.get("/admin/backup-json")
+def download_backup_json(admin=Depends(require_admin)):
+    import json
+
+    with db_session() as conn:
+        snap = export_backup_snapshot(conn)
+        log_audit(conn, admin["id"], admin["email"], "backup_exported", "json_snapshot")
+    return Response(
+        content=json.dumps(snap, indent=2, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="AccountsFlow_Full_Backup.json"'},
+    )
+
+
+class RestoreBackupRequest(BaseModel):
+    tables: Dict[str, Any]
+
+
+@router.post("/admin/restore-json")
+def upload_restore_json(body: RestoreBackupRequest, admin=Depends(require_admin)):
+    with db_session() as conn:
+        try:
+            res = restore_backup_snapshot(conn, {"tables": body.tables})
+            log_audit(conn, admin["id"], admin["email"], "backup_restored", str(res.get("restored", {}))[:200])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Restore failed: {exc}") from exc
+    return res

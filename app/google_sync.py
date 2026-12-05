@@ -12,7 +12,14 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from app.database import get_settings_dict, log_audit, utc_now_iso
+from app.database import (
+    DEFAULT_DRIVE_FOLDER_ID,
+    export_backup_snapshot,
+    get_settings_dict,
+    log_audit,
+    restore_backup_snapshot,
+    utc_now_iso,
+)
 from app.summary import BUCKET_LABELS, bucket_label, build_summary
 
 LEDGER_HEADERS = [
@@ -810,8 +817,9 @@ def _guess_mime(suffix: str) -> str:
 def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict[str, Any]:
     settings = get_settings_dict(conn)
     mode = settings.get("google_sync_mode", "apps_script")
-    folder_id = settings.get("google_drive_folder_id", "").strip()
+    folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
     spreadsheet_id = settings.get("google_spreadsheet_id", "").strip()
+    settings["google_drive_folder_id"] = folder_id
 
     if mode == "disabled":
         raise ValueError("Google Sync is disabled in Admin Settings.")
@@ -824,11 +832,17 @@ def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict
             )
         result = _sync_via_apps_script(conn, settings, include_files)
     elif mode == "service_account":
-        if not spreadsheet_id or not folder_id:
-            raise ValueError("Both Google Drive Folder ID and Spreadsheet ID are required for Service Account sync.")
+        if not folder_id:
+            raise ValueError("Google Drive Folder ID is required for Service Account sync.")
         result = _sync_via_service_account(conn, settings, include_files)
     else:
         raise ValueError(f"Unknown sync mode: {mode}")
+
+    if result.get("spreadsheet_id"):
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('google_spreadsheet_id', ?)",
+            (result["spreadsheet_id"],),
+        )
 
     now = utc_now_iso()
     conn.execute("UPDATE transactions SET synced_to_sheet = 1, synced_at = ?", (now,))
@@ -838,6 +852,61 @@ def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict
         (f"Success: {result.get('message', 'Synced')}",),
     )
     return result
+
+
+def restore_from_google(conn: sqlite3.Connection) -> Dict[str, Any]:
+    settings = get_settings_dict(conn)
+    mode = settings.get("google_sync_mode", "apps_script")
+    folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
+
+    if mode == "apps_script":
+        script_url = settings.get("apps_script_url", "").strip()
+        if not script_url:
+            raise ValueError("Google Apps Script Web App URL is not configured.")
+        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            resp = client.post(
+                script_url,
+                json={
+                    "action": "restore_latest",
+                    "secret": settings.get("apps_script_secret", ""),
+                    "folderId": folder_id,
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Apps Script returned HTTP {resp.status_code}")
+            data = resp.json()
+        if not data.get("ok"):
+            raise RuntimeError(data.get("error") or "Cloud backup restore failed.")
+        snap = data.get("backupJson")
+        if not isinstance(snap, dict):
+            raise RuntimeError("Invalid backup JSON returned from Google Drive.")
+        return restore_backup_snapshot(conn, snap)
+
+    if mode == "service_account":
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+
+        sa_raw = settings.get("service_account_json", "").strip()
+        if not sa_raw:
+            raise ValueError("Service Account JSON is missing.")
+        creds = service_account.Credentials.from_service_account_info(
+            json.loads(sa_raw),
+            scopes=["https://www.googleapis.com/auth/drive"],
+        )
+        drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        q_bkp = f"name='Backups' and '{folder_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
+        bkp_folders = drive_service.files().list(q=q_bkp, fields="files(id)").execute().get("files", [])
+        if not bkp_folders:
+            raise ValueError("No Backups folder found in Google Drive yet.")
+        q_file = f"name='AccountsFlow_Full_Backup.json' and '{bkp_folders[0]['id']}' in parents and trashed=false"
+        bkp_files = drive_service.files().list(q=q_file, fields="files(id)").execute().get("files", [])
+        if not bkp_files:
+            raise ValueError("No AccountsFlow_Full_Backup.json found in Backups folder.")
+        raw_bytes = drive_service.files().get_media(fileId=bkp_files[0]["id"]).execute()
+        snap = json.loads(raw_bytes.decode("utf-8"))
+        return restore_backup_snapshot(conn, snap)
+
+    raise ValueError("Google Sync is disabled.")
 
 
 def _sync_via_apps_script(
@@ -850,16 +919,19 @@ def _sync_via_apps_script(
     if include_files:
         excel_b64 = base64.b64encode(build_clean_excel_bytes(conn)).decode("ascii")
 
+    snapshot_json = json.dumps(export_backup_snapshot(conn), ensure_ascii=False)
+
     body = {
         "action": "sync_all",
         "secret": settings.get("apps_script_secret", ""),
-        "folderId": settings.get("google_drive_folder_id", "").strip(),
+        "folderId": (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip(),
         "spreadsheetId": settings.get("google_spreadsheet_id", "").strip(),
         "sheets": payload_data["sheets"],
         "statementFiles": statements_files,
         "billFiles": bill_files,
         "summaryWorkbookBase64": excel_b64,
         "summaryWorkbookName": f"AccountsFlow_CA_Report_{utc_now_iso()[:10]}.xlsx",
+        "backupSnapshotJson": snapshot_json,
     }
 
     with httpx.Client(timeout=60.0, follow_redirects=True) as client:
@@ -883,6 +955,8 @@ def _sync_via_apps_script(
             (item.get("fileUrl", ""), item["txn_id"]),
         )
 
+    returned_sheet_id = (data.get("spreadsheetId") or "").strip()
+
     # Refresh sheets once if newly uploaded bill URLs were written so Bill Drive Link is populated immediately
     if new_bills:
         refreshed = _build_sheet_payload(conn)
@@ -892,8 +966,8 @@ def _sync_via_apps_script(
                 json={
                     "action": "sync_all",
                     "secret": settings.get("apps_script_secret", ""),
-                    "folderId": settings.get("google_drive_folder_id", "").strip(),
-                    "spreadsheetId": settings.get("google_spreadsheet_id", "").strip(),
+                    "folderId": body["folderId"],
+                    "spreadsheetId": returned_sheet_id or body["spreadsheetId"],
                     "sheets": refreshed["sheets"],
                 },
             )
@@ -901,9 +975,10 @@ def _sync_via_apps_script(
     return {
         "ok": True,
         "mode": "apps_script",
-        "message": f"Synced {payload_data['ledger_count']} transactions across 7 CA sheets",
+        "message": f"Synced {payload_data['ledger_count']} transactions, bills & cloud backup to Google Drive & Sheets!",
         "uploaded_statements": len(data.get("uploadedStatements", [])),
         "uploaded_bills": len(new_bills),
+        "spreadsheet_id": returned_sheet_id,
         "spreadsheet_url": data.get("spreadsheetUrl", ""),
         "folder_url": data.get("folderUrl", ""),
     }
@@ -929,41 +1004,64 @@ def _sync_via_service_account(
     drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
     sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
 
-    folder_id = settings["google_drive_folder_id"].strip()
-    spreadsheet_id = settings["google_spreadsheet_id"].strip()
+    folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
+    spreadsheet_id = settings.get("google_spreadsheet_id", "").strip()
+
+    def ensure_subfolder(parent_id: str, path_parts: List[str]) -> str:
+        cur_parent = parent_id
+        for part in path_parts:
+            q = (
+                f"name='{part.replace(chr(39), '')}' and '{cur_parent}' in parents "
+                "and mimeType='application/vnd.google-apps.folder' and trashed=false"
+            )
+            res = drive_service.files().list(q=q, fields="files(id, name)").execute()
+            files = res.get("files", [])
+            if files:
+                cur_parent = files[0]["id"]
+            else:
+                created = (
+                    drive_service.files()
+                    .create(
+                        body={
+                            "name": part,
+                            "mimeType": "application/vnd.google-apps.folder",
+                            "parents": [cur_parent],
+                        },
+                        fields="id",
+                    )
+                    .execute()
+                )
+                cur_parent = created["id"]
+        return cur_parent
+
+    if not spreadsheet_id:
+        q_sheet = (
+            f"name='AccountsFlow Master Ledger' and '{folder_id}' in parents "
+            "and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false"
+        )
+        found = drive_service.files().list(q=q_sheet, fields="files(id)").execute().get("files", [])
+        if found:
+            spreadsheet_id = found[0]["id"]
+        else:
+            created_sheet = (
+                drive_service.files()
+                .create(
+                    body={
+                        "name": "AccountsFlow Master Ledger",
+                        "mimeType": "application/vnd.google-apps.spreadsheet",
+                        "parents": [folder_id],
+                    },
+                    fields="id",
+                )
+                .execute()
+            )
+            spreadsheet_id = created_sheet["id"]
 
     uploaded_statements = 0
     uploaded_bills = 0
 
     if include_files:
         statements_files, bill_files = _collect_pending_files(conn)
-
-        def ensure_subfolder(parent_id: str, path_parts: List[str]) -> str:
-            cur_parent = parent_id
-            for part in path_parts:
-                q = (
-                    f"name='{part.replace(chr(39), '')}' and '{cur_parent}' in parents "
-                    "and mimeType='application/vnd.google-apps.folder' and trashed=false"
-                )
-                res = drive_service.files().list(q=q, fields="files(id, name)").execute()
-                files = res.get("files", [])
-                if files:
-                    cur_parent = files[0]["id"]
-                else:
-                    created = (
-                        drive_service.files()
-                        .create(
-                            body={
-                                "name": part,
-                                "mimeType": "application/vnd.google-apps.folder",
-                                "parents": [cur_parent],
-                            },
-                            fields="id",
-                        )
-                        .execute()
-                    )
-                    cur_parent = created["id"]
-            return cur_parent
 
         for st in statements_files:
             target_parent = ensure_subfolder(folder_id, st["subfolder"].split("/"))
@@ -1026,12 +1124,28 @@ def _sync_via_service_account(
             body={"values": values},
         ).execute()
 
+    # Always upload full DB backup snapshot into Backups/AccountsFlow_Full_Backup.json
+    bkp_parent = ensure_subfolder(folder_id, ["Backups"])
+    q_bkp = f"name='AccountsFlow_Full_Backup.json' and '{bkp_parent}' in parents and trashed=false"
+    old_bkps = drive_service.files().list(q=q_bkp, fields="files(id)").execute().get("files", [])
+    bkp_bytes = json.dumps(export_backup_snapshot(conn), ensure_ascii=False).encode("utf-8")
+    bkp_media = MediaInMemoryUpload(bkp_bytes, mimetype="application/json")
+    if old_bkps:
+        drive_service.files().update(fileId=old_bkps[0]["id"], media_body=bkp_media).execute()
+    else:
+        drive_service.files().create(
+            body={"name": "AccountsFlow_Full_Backup.json", "parents": [bkp_parent]},
+            media_body=bkp_media,
+            fields="id",
+        ).execute()
+
     return {
         "ok": True,
         "mode": "service_account",
-        "message": f"Synced {payload_data['ledger_count']} transactions to Google Sheets & Drive",
+        "message": f"Synced {payload_data['ledger_count']} transactions & backup to Google Sheets & Drive",
         "uploaded_statements": uploaded_statements,
         "uploaded_bills": uploaded_bills,
+        "spreadsheet_id": spreadsheet_id,
         "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}",
         "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
     }

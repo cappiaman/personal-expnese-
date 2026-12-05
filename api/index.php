@@ -9,17 +9,73 @@ declare(strict_types=1);
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 
+define('DEFAULT_DRIVE_FOLDER_ID', '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI');
+
 $BASE_DIR = dirname(__DIR__);
-$DATA_DIR = $BASE_DIR . '/data';
-$UPLOAD_DIR = $BASE_DIR . '/uploads';
+$STORAGE_ROOT = $BASE_DIR;
+$STORAGE_MODE = 'public_html_local';
+
+$candidates = [];
+$env_dir = getenv('ACCOUNTSFLOW_STORAGE_DIR');
+if ($env_dir) {
+    $candidates[] = ['dir' => rtrim($env_dir, '/'), 'mode' => 'env_custom'];
+}
+$parent_dir = dirname($BASE_DIR);
+if ($parent_dir && $parent_dir !== '/' && $parent_dir !== $BASE_DIR) {
+    $candidates[] = ['dir' => $parent_dir . '/accountsflow_persistent', 'mode' => 'persistent_parent'];
+}
+$grand_dir = $parent_dir ? dirname($parent_dir) : '';
+if ($grand_dir && $grand_dir !== '/' && $grand_dir !== $parent_dir) {
+    $candidates[] = ['dir' => $grand_dir . '/accountsflow_persistent', 'mode' => 'persistent_grandparent'];
+}
+
+foreach ($candidates as $cand) {
+    $try_data = $cand['dir'] . '/data';
+    if ((is_dir($try_data) || @mkdir($try_data, 0755, true)) && @is_writable($try_data)) {
+        $probe = $try_data . '/.write_probe';
+        if (@file_put_contents($probe, 'ok') !== false) {
+            @unlink($probe);
+            $STORAGE_ROOT = $cand['dir'];
+            $STORAGE_MODE = $cand['mode'];
+            break;
+        }
+    }
+}
+
+$DATA_DIR = $STORAGE_ROOT . '/data';
+$UPLOAD_DIR = $STORAGE_ROOT . '/uploads';
 $STATEMENTS_DIR = $UPLOAD_DIR . '/statements';
 $BILLS_DIR = $UPLOAD_DIR . '/bills';
 $DB_PATH = $DATA_DIR . '/accounts.db';
 $SECRET_FILE = $DATA_DIR . '/.jwt_secret';
 
-foreach ([$DATA_DIR, $UPLOAD_DIR, $STATEMENTS_DIR, $BILLS_DIR] as $dir) {
+foreach ([$STORAGE_ROOT, $DATA_DIR, $UPLOAD_DIR, $STATEMENTS_DIR, $BILLS_DIR] as $dir) {
     if (!is_dir($dir)) {
         @mkdir($dir, 0755, true);
+    }
+}
+if ($STORAGE_ROOT !== $BASE_DIR && !file_exists($STORAGE_ROOT . '/.htaccess')) {
+    @file_put_contents($STORAGE_ROOT . '/.htaccess', "Require all denied\n");
+}
+
+// Auto-migrate existing DB & uploads out of public_html into persistent storage if switching on upgrade
+if ($STORAGE_ROOT !== $BASE_DIR && !file_exists($DB_PATH) && file_exists($BASE_DIR . '/data/accounts.db')) {
+    @copy($BASE_DIR . '/data/accounts.db', $DB_PATH);
+    if (file_exists($BASE_DIR . '/data/.jwt_secret') && !file_exists($SECRET_FILE)) {
+        @copy($BASE_DIR . '/data/.jwt_secret', $SECRET_FILE);
+    }
+    foreach (['statements' => $STATEMENTS_DIR, 'bills' => $BILLS_DIR] as $sub => $dest_dir) {
+        $src_dir = $BASE_DIR . '/uploads/' . $sub;
+        if (is_dir($src_dir)) {
+            foreach (@scandir($src_dir) ?: [] as $fn) {
+                if ($fn === '.' || $fn === '..') continue;
+                $src_f = $src_dir . '/' . $fn;
+                $dst_f = $dest_dir . '/' . $fn;
+                if (is_file($src_f) && !file_exists($dst_f)) {
+                    @copy($src_f, $dst_f);
+                }
+            }
+        }
     }
 }
 
@@ -278,7 +334,7 @@ function init_schema(PDO $pdo): void {
         'organization_name' => 'Company Accounts Hub',
         'currency_symbol' => '₹',
         'google_sync_mode' => 'apps_script',
-        'google_drive_folder_id' => '',
+        'google_drive_folder_id' => DEFAULT_DRIVE_FOLDER_ID,
         'google_spreadsheet_id' => '',
         'apps_script_url' => '',
         'apps_script_secret' => '',
@@ -288,6 +344,65 @@ function init_schema(PDO $pdo): void {
     ];
     $sStmt = $pdo->prepare('INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)');
     foreach ($settings as $k => $v) $sStmt->execute([$k, $v]);
+    $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'google_drive_folder_id' AND (value IS NULL OR TRIM(value) = '')")
+        ->execute([DEFAULT_DRIVE_FOLDER_ID]);
+}
+
+function backup_table_names(): array {
+    return ['users', 'companies', 'projects', 'expense_types', 'bank_accounts', 'statements', 'transactions', 'tagging_rules', 'app_settings'];
+}
+
+function export_backup_snapshot_php(PDO $pdo): array {
+    $tables = [];
+    foreach (backup_table_names() as $tbl) {
+        $tables[$tbl] = $pdo->query("SELECT * FROM $tbl")->fetchAll();
+    }
+    return [
+        'schema_version' => 1,
+        'exported_at' => utc_now(),
+        'tables' => $tables,
+    ];
+}
+
+function restore_backup_snapshot_php(PDO $pdo, array $snap): array {
+    $tables = $snap['tables'] ?? null;
+    if (!is_array($tables)) json_err('Invalid backup snapshot: missing tables.');
+    $restored = [];
+    $pdo->exec('PRAGMA foreign_keys = OFF');
+    try {
+        foreach (backup_table_names() as $tbl) {
+            $rows = $tables[$tbl] ?? [];
+            if (!is_array($rows) || empty($rows)) {
+                $restored[$tbl] = 0;
+                continue;
+            }
+            $cols_info = $pdo->query("PRAGMA table_info($tbl)")->fetchAll();
+            $valid_cols = [];
+            foreach ($cols_info as $ci) $valid_cols[$ci['name']] = true;
+            $count = 0;
+            foreach ($rows as $row) {
+                if (!is_array($row)) continue;
+                $cols = [];
+                $vals = [];
+                foreach ($row as $k => $v) {
+                    if (isset($valid_cols[$k])) {
+                        $cols[] = $k;
+                        $vals[] = $v;
+                    }
+                }
+                if (empty($cols)) continue;
+                $phs = implode(', ', array_fill(0, count($cols), '?'));
+                $col_sql = implode(', ', $cols);
+                $st = $pdo->prepare("INSERT OR REPLACE INTO $tbl ($col_sql) VALUES ($phs)");
+                $st->execute($vals);
+                $count++;
+            }
+            $restored[$tbl] = $count;
+        }
+    } finally {
+        $pdo->exec('PRAGMA foreign_keys = ON');
+    }
+    return ['ok' => true, 'restored' => $restored];
 }
 
 function log_audit(PDO $pdo, ?int $uid, ?string $email, string $action, string $details = ''): void {
@@ -537,7 +652,13 @@ $secret = get_jwt_secret($SECRET_FILE);
 try {
     // Health
     if ($method === 'GET' && ($route === '/health' || $route === '/')) {
-        json_out(['ok' => true, 'runtime' => 'php']);
+        json_out([
+            'ok' => true,
+            'runtime' => 'php',
+            'storage_mode' => $STORAGE_MODE,
+            'storage_dir' => $STORAGE_ROOT,
+            'drive_folder_id' => DEFAULT_DRIVE_FOLDER_ID,
+        ]);
     }
 
     // Auth Bootstrap
@@ -777,6 +898,25 @@ try {
         $st = $pdo->prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?');
         $st->execute([$limit]);
         json_out(['logs' => $st->fetchAll()]);
+    }
+
+    if ($method === 'GET' && $route === '/admin/backup-json') {
+        $admin = require_user($pdo, $secret, true, true);
+        $snap = export_backup_snapshot_php($pdo);
+        log_audit($pdo, $admin['id'], $admin['email'], 'backup_exported', 'json_snapshot');
+        send_cors_headers();
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="AccountsFlow_Full_Backup.json"');
+        echo json_encode($snap, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    if ($method === 'POST' && $route === '/admin/restore-json') {
+        $admin = require_user($pdo, $secret, true, true);
+        $b = get_json_body();
+        $res = restore_backup_snapshot_php($pdo, $b);
+        log_audit($pdo, $admin['id'], $admin['email'], 'backup_restored', json_encode($res['restored']));
+        json_out($res);
     }
 
     // Accounts
@@ -1355,20 +1495,35 @@ try {
         json_out(['ok' => true, 'updated_count' => $updated, 'unchanged_count' => $unchanged, 'created_companies' => $created_co]);
     }
 
-    // Google Sync & Test (Apps Script via cURL)
+    // Google Sync & Test (Apps Script + Service Account via cURL / OpenSSL)
     if ($method === 'POST' && $route === '/sync/test') {
         require_user($pdo, $secret, true, true);
         $s = [];
         foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
+        $mode = $s['google_sync_mode'] ?? 'apps_script';
+        $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
+        if ($mode === 'service_account') {
+            $sa_raw = trim((string)($s['service_account_json'] ?? ''));
+            if ($sa_raw === '') json_err('Service Account JSON is empty.');
+            $sa = json_decode($sa_raw, true);
+            if (!is_array($sa) || empty($sa['client_email']) || empty($sa['private_key'])) {
+                json_err('Invalid Service Account JSON.');
+            }
+            json_out(['ok' => true, 'message' => 'Service Account JSON is valid (' . $sa['client_email'] . '). Click Sync Now to verify Drive access on folder ' . $folder_id]);
+        }
         $url = trim((string)($s['apps_script_url'] ?? ''));
-        if ($url === '') json_err('Apps Script Web App URL is empty.');
+        if ($url === '') json_err('Apps Script Web App URL is empty. Copy Code.gs -> Deploy Web App -> paste URL first.');
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_POST => true,
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS => json_encode(['action' => 'ping', 'secret' => $s['apps_script_secret'] ?? '']),
+            CURLOPT_POSTFIELDS => json_encode([
+                'action' => 'ping',
+                'secret' => $s['apps_script_secret'] ?? '',
+                'folderId' => $folder_id,
+            ]),
             CURLOPT_TIMEOUT => 20,
         ]);
         $resp = curl_exec($ch);
@@ -1380,17 +1535,50 @@ try {
         json_out(['ok' => true, 'message' => $data['message'] ?? 'Connected!']);
     }
 
+    if ($method === 'POST' && $route === '/sync/restore-from-google') {
+        $admin = require_user($pdo, $secret, true, true);
+        $s = [];
+        foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
+        $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
+        $url = trim((string)($s['apps_script_url'] ?? ''));
+        if ($url === '') json_err('Apps Script Web App URL is required to restore from Google Drive.');
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS => json_encode([
+                'action' => 'restore_latest',
+                'secret' => $s['apps_script_secret'] ?? '',
+                'folderId' => $folder_id,
+            ]),
+            CURLOPT_TIMEOUT => 60,
+        ]);
+        $resp = curl_exec($ch);
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($err) json_err("Google restore failed: $err");
+        $data = json_decode((string)$resp, true);
+        if (empty($data['ok']) || empty($data['backupJson'])) {
+            json_err($data['error'] ?? 'Cloud backup not found in Google Drive folder yet.');
+        }
+        $res = restore_backup_snapshot_php($pdo, $data['backupJson']);
+        log_audit($pdo, $admin['id'], $admin['email'], 'google_restore', json_encode($res['restored']));
+        json_out($res);
+    }
+
     if ($method === 'POST' && $route === '/sync/google') {
         $user = require_user($pdo, $secret, true, false);
         $b = get_json_body();
         $s = [];
         foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
+        $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
         $url = trim((string)($s['apps_script_url'] ?? ''));
         if ($url === '') json_err('Apps Script Web App URL is not configured in Admin -> Google Drive & Sheets.');
 
         $sheets = $b['sheets'] ?? null;
         if (!$sheets) {
-            // Build clean ledger sheets server-side if frontend didn't send pre-built sheets
             $ledger = $pdo->query("SELECT t.*, b.account_name, b.bank_name, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by ORDER BY t.txn_date DESC, t.id DESC")->fetchAll();
             $headers = ['Txn ID', 'Date', 'Account Name', 'Bank', 'Transaction Bucket', 'Company', 'Project', 'Expense Type', 'Description / Purpose', 'Payee / Party', 'Direction', 'Debit', 'Credit', 'Balance', 'Paid By', 'Bill Available', 'Bill Number', 'Bill Drive Link', 'Reference / UTR', 'UPI ID', 'Raw Bank Narration', 'Tag Status', 'Tagged By', 'Tagged At', 'Statement File', 'Orig Currency', 'Orig Amount'];
             $to_row = function ($r) {
@@ -1407,28 +1595,38 @@ try {
             }
         }
 
+        $resolve_upload = function ($stored_path, $fallback_dir) {
+            if ($stored_path && file_exists($stored_path)) return $stored_path;
+            $alt = $fallback_dir . '/' . basename((string)$stored_path);
+            return ($stored_path && file_exists($alt)) ? $alt : null;
+        };
+
         $stmt_files = [];
         foreach ($pdo->query("SELECT s.id, s.filename, s.stored_path, b.account_name FROM statements s JOIN bank_accounts b ON b.id = s.bank_account_id WHERE (s.drive_file_url IS NULL OR s.drive_file_url = '')")->fetchAll() as $r) {
-            if (file_exists($r['stored_path']) && filesize($r['stored_path']) <= 6 * 1024 * 1024) {
-                $stmt_files[] = ['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($r['stored_path'])), 'mime_type' => 'application/octet-stream'];
+            $path = $resolve_upload($r['stored_path'], $STATEMENTS_DIR);
+            if ($path && filesize($path) <= 6 * 1024 * 1024) {
+                $stmt_files[] = ['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
             }
         }
         $bill_files = [];
         foreach ($pdo->query("SELECT t.id, t.bill_file_path, t.classification, COALESCE(t.company_name, 'Personal') AS company_name, t.txn_date FROM transactions t WHERE t.bill_file_path IS NOT NULL AND t.bill_file_path != '' AND (t.bill_drive_url IS NULL OR t.bill_drive_url = '')")->fetchAll() as $r) {
-            if (file_exists($r['bill_file_path']) && filesize($r['bill_file_path']) <= 6 * 1024 * 1024) {
+            $path = $resolve_upload($r['bill_file_path'], $BILLS_DIR);
+            if ($path && filesize($path) <= 6 * 1024 * 1024) {
                 $folder = $r['classification'] === 'brother_advance' ? 'Brother Advances' : $r['company_name'];
-                $bill_files[] = ['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($r['bill_file_path']), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($r['bill_file_path'])), 'mime_type' => 'application/octet-stream'];
+                $bill_files[] = ['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($path), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
             }
         }
 
+        $backup_snap = export_backup_snapshot_php($pdo);
         $payload = [
             'action' => 'sync_all',
             'secret' => $s['apps_script_secret'] ?? '',
-            'folderId' => trim((string)($s['google_drive_folder_id'] ?? '')),
+            'folderId' => $folder_id,
             'spreadsheetId' => trim((string)($s['google_spreadsheet_id'] ?? '')),
             'sheets' => $sheets,
             'statementFiles' => $stmt_files,
             'billFiles' => $bill_files,
+            'backupSnapshotJson' => json_encode($backup_snap, JSON_UNESCAPED_UNICODE),
         ];
         $ch = curl_init($url);
         curl_setopt_array($ch, [
@@ -1453,9 +1651,19 @@ try {
         foreach ($data['uploadedBills'] ?? [] as $it) {
             $pdo->prepare('UPDATE transactions SET bill_drive_url = ? WHERE id = ?')->execute([$it['fileUrl'] ?? '', $it['txn_id']]);
         }
+        $ret_sheet_id = trim((string)($data['spreadsheetId'] ?? ''));
+        if ($ret_sheet_id !== '') {
+            $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('google_spreadsheet_id', ?)")->execute([$ret_sheet_id]);
+        }
         $pdo->prepare('UPDATE transactions SET synced_to_sheet = 1, synced_at = ?')->execute([$now]);
         $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_at', ?)")->execute([$now]);
-        json_out(['ok' => true, 'message' => 'Synced all transactions, bills & per-card sheets to Google Drive & Sheets!']);
+        json_out([
+            'ok' => true,
+            'message' => 'Synced all transactions, bills, per-card sheets & full backup to Google Drive & Sheets!',
+            'spreadsheet_id' => $ret_sheet_id,
+            'spreadsheet_url' => $data['spreadsheetUrl'] ?? '',
+            'folder_url' => $data['folderUrl'] ?? '',
+        ]);
     }
 
     json_err("Endpoint not found: $method $route", 404);

@@ -486,3 +486,16 @@ def test_client_parsed_batch_and_excel_sync(client):
         assert after["classification"] == "brother_advance"
         assert after["company_name"] == "Acme Corp"
         assert after["bill_number"] == "INV-901"
+
+    # Pre-configured Google Drive Folder + Full JSON Backup/Restore
+    settings = client.get("/api/admin/settings", headers=headers).json()["settings"]
+    assert settings["google_drive_folder_id"] == "1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI"
+
+    bkp = client.get("/api/admin/backup-json", headers=headers)
+    assert bkp.status_code == 200
+    snap = bkp.json()
+    assert len(snap["tables"]["transactions"]) == 2
+
+    rst = client.post("/api/admin/restore-json", json={"tables": snap["tables"]}, headers=headers)
+    assert rst.status_code == 200
+    assert rst.json()["restored"]["transactions"] == 2
