@@ -605,3 +605,92 @@ def test_credit_card_emi_detection_and_retroactive_tagging(client):
     after_sum = client.get("/api/summary?scope=credit_card", headers=headers).json()["emi_summary"]
     assert after_sum["total_amount"] == 5076.6
     assert after_sum["principal"]["amount"] == 4500.0
+
+
+def test_apps_script_two_phase_sync_and_utf8_tabs(client, monkeypatch):
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "Sync Admin", "email": "sync_admin@test.com", "password": "password123"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+    csv_bank = (
+        b"IDFC First Bank Account XXXX1234\n"
+        b"Transaction Date,Narration,Withdrawal Amt,Deposit Amt,Closing Balance\n"
+        b"01/09/2026,UPI/DR/777111222333/AWS INDIA/PAYTM,1200.00,,50000.00\n"
+    )
+    csv_cc = (
+        b"HDFC Credit Card Statement - Card XXXX 8899\n"
+        b"Date,Narration,Amount,Dr/Cr\n"
+        b"02/09/2026,SMARTEMI PRINCIPAL 01/12 APPLE,2500.00,DR\n"
+    )
+    assert client.post(
+        "/api/statements/upload-batch",
+        data={"account_mode": "auto", "auto_create_missing": "true"},
+        files=[
+            ("files", ("IDFC_First_1234.csv", csv_bank, "text/csv")),
+            ("files", ("HDFC_Credit_Card_8899.csv", csv_cc, "text/csv")),
+        ],
+        headers=headers,
+    ).status_code == 201
+
+    captured = []
+    import app.google_sync as gs_mod
+
+    def fake_post(url, body, timeout=120.0):
+        captured.append({"url": url, "body": body})
+        return {
+            "ok": True,
+            "spreadsheetId": body.get("spreadsheetId") or "sheet_123",
+            "spreadsheetUrl": "https://docs.google.com/spreadsheets/d/sheet_123/edit",
+            "folderUrl": "https://drive.google.com/drive/folders/folder_123",
+            "uploadedStatements": [
+                {"statement_id": s["statement_id"], "fileId": f"fid_{s['statement_id']}", "fileUrl": f"https://drive.google.com/file/d/fid_{s['statement_id']}"}
+                for s in body.get("statementFiles", [])
+            ],
+            "uploadedBills": [],
+        }
+
+    monkeypatch.setattr(gs_mod, "_post_apps_script", fake_post)
+
+    # Phase 1: sheets + cloud backup
+    r1 = client.post("/api/sync/google?phase=sheets", headers=headers)
+    assert r1.status_code == 200, r1.text
+    d1 = r1.json()
+    assert d1["ok"] is True
+    assert d1["synced_rows"] == 2
+    assert d1["synced_tabs"] >= 9
+    assert len(captured) >= 1
+    all_tab_names = []
+    has_backup = False
+    for call in captured:
+        b = call["body"]
+        assert b["action"] == "sync_all"
+        if b.get("backupSnapshotJson"):
+            has_backup = True
+        for k in b.get("sheets", {}).keys():
+            all_tab_names.append(k)
+            assert len(k) <= 31
+            k.encode("utf-8")
+    assert has_backup is True
+    assert "CA Summary" in all_tab_names
+    assert "Master Ledger (Editable)" in all_tab_names
+
+    # Verify Master Ledger (Editable) actually received header + 2 transaction rows
+    master_rows = None
+    for call in captured:
+        if "Master Ledger (Editable)" in call["body"].get("sheets", {}):
+            master_rows = call["body"]["sheets"]["Master Ledger (Editable)"]
+    assert master_rows is not None and len(master_rows) == 3
+
+    # Phase 2: files upload + Excel workbook
+    captured.clear()
+    r2 = client.post("/api/sync/google?phase=files", headers=headers)
+    assert r2.status_code == 200, r2.text
+    d2 = r2.json()
+    assert d2["ok"] is True
+    assert d2["uploaded_statements"] == 2
+    assert len(captured) == 1
+    assert len(captured[0]["body"]["statementFiles"]) == 2
+    assert captured[0]["body"]["summaryWorkbookBase64"]
+

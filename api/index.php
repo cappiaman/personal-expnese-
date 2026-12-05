@@ -1837,16 +1837,104 @@ try {
     }
 
     if ($method === 'POST' && $route === '/sync/google') {
+        if (function_exists('set_time_limit')) @set_time_limit(180);
         $user = require_user($pdo, $secret, true, false);
         $b = get_json_body();
+        $phase = strtolower(trim((string)($_GET['phase'] ?? ($b['phase'] ?? 'all'))));
+        if (!in_array($phase, ['all', 'sheets', 'files'], true)) $phase = 'all';
+        $include_files = !isset($_GET['include_files']) || !in_array(strtolower((string)$_GET['include_files']), ['0', 'false', 'no'], true);
+
         $s = [];
         foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
-        $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
+        if (($s['google_sync_mode'] ?? 'apps_script') === 'disabled') {
+            json_err('Google Sync is disabled in Admin Settings.', 400);
+        }
+
+        $extract_id = function (string $val): string {
+            $v = trim($val);
+            if (preg_match('#/folders/([a-zA-Z0-9_-]+)#', $v, $m)) return $m[1];
+            if (preg_match('#/spreadsheets/d/([a-zA-Z0-9_-]+)#', $v, $m)) return $m[1];
+            return $v;
+        };
+        $clean_utf8 = function ($val) use (&$clean_utf8) {
+            if (is_string($val)) {
+                if (function_exists('mb_convert_encoding')) {
+                    return mb_convert_encoding($val, 'UTF-8', 'UTF-8');
+                }
+                if (function_exists('iconv')) {
+                    $c = @iconv('UTF-8', 'UTF-8//IGNORE', $val);
+                    if ($c !== false) return $c;
+                }
+                return preg_replace('/[^\x09\x0A\x0D\x20-\x7E\x{00A0}-\x{FFFF}]/u', '', $val) ?? '';
+            }
+            if (is_array($val)) {
+                $out = [];
+                foreach ($val as $k => $v) {
+                    $ck = is_string($k) ? $clean_utf8($k) : $k;
+                    $out[$ck] = $clean_utf8($v);
+                }
+                return $out;
+            }
+            return $val;
+        };
+        $safe_json = function ($data) use ($clean_utf8): string {
+            $flags = JSON_UNESCAPED_UNICODE | (defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0);
+            $encoded = json_encode($data, $flags);
+            if ($encoded === false) {
+                $encoded = json_encode($clean_utf8($data), $flags);
+            }
+            if ($encoded === false || $encoded === '') {
+                json_err('Failed to encode Google sync payload: ' . json_last_error_msg(), 500);
+            }
+            return $encoded;
+        };
+        $safe_tab_title = function (string $prefix, string $name, array &$used_titles): string {
+            $raw = trim((string)preg_replace('/[\[\]\*\?:\/\\\\]/', '-', $prefix . $name));
+            $utf8_cut = function (string $txt, int $len): string {
+                if (function_exists('mb_substr')) return mb_substr($txt, 0, $len, 'UTF-8');
+                if (preg_match_all('/./us', $txt, $chars)) return implode('', array_slice($chars[0], 0, $len));
+                return substr(preg_replace('/[\x80-\xFF]/', '', $txt) ?? '', 0, $len);
+            };
+            $base = trim($utf8_cut($raw, 31)) ?: 'Sheet';
+            $cand = $base;
+            $idx = 2;
+            while (isset($used_titles[strtolower($cand)])) {
+                $suffix = " $idx";
+                $cand = $utf8_cut($base, max(1, 31 - strlen($suffix))) . $suffix;
+                $idx++;
+            }
+            $used_titles[strtolower($cand)] = true;
+            return $cand;
+        };
+
+        $folder_id = $extract_id((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
+        $sheet_id = $extract_id((string)($s['google_spreadsheet_id'] ?? '')) ?: DEFAULT_SPREADSHEET_ID;
         $url = trim((string)($s['apps_script_url'] ?? '')) ?: DEFAULT_APPS_SCRIPT_URL;
 
-        $sheets = $b['sheets'] ?? null;
+        $post_apps_script = function (array $payload) use ($url, $safe_json): array {
+            $body_str = $safe_json($payload);
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Expect:'],
+                CURLOPT_POSTFIELDS => $body_str,
+                CURLOPT_TIMEOUT => 120,
+            ]);
+            $resp = curl_exec($ch);
+            $err = curl_error($ch);
+            $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($err) json_err("Apps Script sync failed: $err", 502);
+            $data = json_decode((string)$resp, true);
+            if (!is_array($data)) json_err("Unexpected response (HTTP $http_code) from Google Apps Script.", 502);
+            if (empty($data['ok'])) json_err($data['error'] ?? 'Apps Script sync error', 502);
+            return $data;
+        };
+
         $ledger = $pdo->query("SELECT t.*, b.account_name, b.bank_name, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by ORDER BY t.txn_date DESC, t.id DESC")->fetchAll();
-        if (!$sheets) {
+        $build_all_sheets = function () use ($pdo, $ledger, $clean_utf8, $safe_tab_title): array {
             $summary = build_summary_data($pdo, [], null);
             $ov = $summary['overview'] ?? [];
             $now = utc_now();
@@ -1861,115 +1949,219 @@ try {
             ];
 
             $headers = ['Txn ID', 'Date', 'Account Name', 'Bank', 'Transaction Bucket', 'Company', 'Project', 'Expense Type', 'Description / Purpose', 'Payee / Party', 'Direction', 'Debit', 'Credit', 'Balance', 'Paid By', 'Bill Available', 'Bill Number', 'Bill Drive Link', 'Reference / UTR', 'UPI ID', 'Raw Bank Narration', 'Tag Status', 'Tagged By', 'Tagged At', 'Statement File', 'Orig Currency', 'Orig Amount'];
-            $to_row = function ($r) {
+            $to_row = function ($r) use ($clean_utf8) {
                 $deb = $r['direction'] === 'DEBIT';
-                return [$r['id'], $r['txn_date'], $r['account_name'], $r['bank_name'], bucket_label($r['classification']), $r['company_name'] ?: '', $r['project_name'] ?: '', $r['expense_type'] ?: '', $r['description'] ?: '', $r['extracted_payee'] ?: '', $r['direction'], $deb ? round((float)$r['amount'], 2) : 0.0, !$deb ? round((float)$r['amount'], 2) : 0.0, $r['closing_balance'] ?? '', $r['payment_mode'] ?: '', $r['bill_available'] ? 'Yes' : 'No', $r['bill_number'] ?: '', $r['bill_drive_url'] ?: '', $r['reference_no'] ?: '', $r['upi_id'] ?: '', $r['raw_narration'], ucfirst((string)$r['tag_status']), $r['tagged_by_name'] ?: '', $r['tagged_at'] ?: '', $r['statement_filename'] ?: '', $r['original_currency'] ?: 'INR', $r['original_amount'] ?? $r['amount']];
+                return $clean_utf8([
+                    $r['id'],
+                    $r['txn_date'] ?? '',
+                    $r['account_name'] ?? '',
+                    $r['bank_name'] ?? '',
+                    bucket_label($r['classification']),
+                    $r['company_name'] ?: ($r['classification'] === 'personal' ? 'Personal' : ''),
+                    $r['project_name'] ?: '',
+                    $r['expense_type'] ?: '',
+                    $r['description'] ?: '',
+                    $r['extracted_payee'] ?: '',
+                    $r['direction'] ?? 'DEBIT',
+                    $deb ? round((float)$r['amount'], 2) : 0.0,
+                    !$deb ? round((float)$r['amount'], 2) : 0.0,
+                    $r['closing_balance'] ?? '',
+                    $r['payment_mode'] ?: '',
+                    $r['bill_available'] ? 'Yes' : 'No',
+                    $r['bill_number'] ?: '',
+                    $r['bill_drive_url'] ?: '',
+                    $r['reference_no'] ?: '',
+                    $r['upi_id'] ?: '',
+                    $r['raw_narration'] ?? '',
+                    ucfirst((string)($r['tag_status'] ?: 'untagged')),
+                    $r['tagged_by_name'] ?: '',
+                    $r['tagged_at'] ?: '',
+                    $r['statement_filename'] ?: '',
+                    $r['original_currency'] ?: 'INR',
+                    $r['original_amount'] ?? $r['amount'],
+                ]);
             };
-            $master = array_map($to_row, $ledger);
+            $master = array_values(array_map($to_row, $ledger));
             $co_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return in_array($x['classification'], ['company_expense', 'business'], true); })));
             $bro_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'brother_advance'; })));
             $per_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'personal'; })));
             $cc_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'transfer'; })));
             $miss_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return in_array($x['classification'], ['company_expense', 'brother_advance', 'business'], true) && $x['direction'] === 'DEBIT' && empty($x['bill_available']) && $x['tag_status'] === 'tagged'; })));
+            $cp_rows = array_merge([['Company', 'Project', 'Txns', 'Total Debit', 'Total Credit']], array_map(function ($p) use ($clean_utf8) {
+                return $clean_utf8([$p['company_name'], $p['project_name'], (int)$p['txn_count'], round((float)$p['total_debit'], 2), round((float)$p['total_credit'], 2)]);
+            }, $summary['by_project'] ?? []));
 
-            $sheets = [
+            $sheets_out = [
                 'CA Summary' => $sum_rows,
                 'Master Ledger (Editable)' => array_merge([$headers], $master),
                 'Company Expenses' => array_merge([$headers], $co_rows),
                 'Brother Advances' => array_merge([$headers], $bro_rows),
                 'Personal Transactions' => array_merge([$headers], $per_rows),
                 'CC Bills & Transfers' => array_merge([$headers], $cc_rows),
+                'By Company & Project' => $cp_rows,
                 'Missing Bills Schedule' => array_merge([$headers], $miss_rows),
             ];
-            foreach ($pdo->query('SELECT id, account_name, account_kind FROM bank_accounts ORDER BY id ASC')->fetchAll() as $acc) {
+            $used_titles = [];
+            foreach (array_keys($sheets_out) as $t) $used_titles[strtolower($t)] = true;
+            foreach ($pdo->query('SELECT id, account_name, account_kind FROM bank_accounts ORDER BY account_kind ASC, id ASC')->fetchAll() as $acc) {
                 $prefix = $acc['account_kind'] === 'credit_card' ? 'Card - ' : ($acc['account_kind'] === 'paytm' ? 'Paytm - ' : ($acc['account_kind'] === 'cred' ? 'CRED - ' : 'Bank - '));
-                $tab = substr(preg_replace('/[\[\]\*\?:\/\\\\]/', '-', $prefix . $acc['account_name']), 0, 31);
+                $tab = $safe_tab_title($prefix, (string)$acc['account_name'], $used_titles);
                 $rows = array_values(array_map($to_row, array_filter($ledger, function ($x) use ($acc) { return (int)$x['bank_account_id'] === (int)$acc['id']; })));
-                $sheets[$tab] = array_merge([$headers], $rows);
+                $sheets_out[$tab] = array_merge([$headers], $rows);
             }
-        }
-
-        $resolve_upload = function ($stored_path, $fallback_dir) {
-            if ($stored_path && file_exists($stored_path)) return $stored_path;
-            $alt = $fallback_dir . '/' . basename((string)$stored_path);
-            return ($stored_path && file_exists($alt)) ? $alt : null;
+            return $sheets_out;
         };
 
-        $stmt_files = [];
-        $file_bytes = 0;
-        $max_batch_bytes = 4 * 1024 * 1024;
-        foreach ($pdo->query("SELECT s.id, s.filename, s.stored_path, b.account_name FROM statements s JOIN bank_accounts b ON b.id = s.bank_account_id WHERE (s.drive_file_url IS NULL OR s.drive_file_url = '')")->fetchAll() as $r) {
-            $path = $resolve_upload($r['stored_path'], $STATEMENTS_DIR);
-            if ($path) {
-                $sz = filesize($path);
-                if ($sz > 0 && $sz <= 3 * 1024 * 1024 && ($file_bytes + $sz) <= $max_batch_bytes && count($stmt_files) < 5) {
-                    $file_bytes += $sz;
-                    $stmt_files[] = ['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+        $chunk_sheets = function (array $all_sheets): array {
+            $batches = [];
+            $cur = [];
+            $cur_rows = 0;
+            foreach ($all_sheets as $tab_name => $rows) {
+                $rlen = count($rows);
+                if (!empty($cur) && (count($cur) >= 4 || ($cur_rows + $rlen) > 800)) {
+                    $batches[] = $cur;
+                    $cur = [];
+                    $cur_rows = 0;
                 }
+                $cur[$tab_name] = $rows;
+                $cur_rows += $rlen;
+            }
+            if (!empty($cur)) $batches[] = $cur;
+            return !empty($batches) ? $batches : [[]];
+        };
+
+        $sheets_input = $b['sheets'] ?? null;
+        $all_sheets = is_array($sheets_input) ? $sheets_input : $build_all_sheets();
+        $ret_sheet_id = $sheet_id;
+        $sheet_url = '';
+        $folder_url = '';
+
+        // Phase 1: Always populate Google Sheet tabs & backup snapshot cleanly in right-sized batches first
+        if ($phase === 'all' || $phase === 'sheets') {
+            $backup_snap = export_backup_snapshot_php($pdo);
+            $backup_json_str = $safe_json($backup_snap);
+            $batches = $chunk_sheets($all_sheets);
+            foreach ($batches as $idx => $batch_sheets) {
+                $payload = [
+                    'action' => 'sync_all',
+                    'secret' => $s['apps_script_secret'] ?? '',
+                    'folderId' => $folder_id,
+                    'spreadsheetId' => $ret_sheet_id,
+                    'sheets' => $batch_sheets,
+                ];
+                if ($idx === 0) $payload['backupSnapshotJson'] = $backup_json_str;
+                $data = $post_apps_script($payload);
+                $ret_sheet_id = trim((string)($data['spreadsheetId'] ?? '')) ?: $ret_sheet_id;
+                $sheet_url = $data['spreadsheetUrl'] ?? $sheet_url;
+                $folder_url = $data['folderUrl'] ?? $folder_url;
             }
         }
-        $bill_files = [];
-        foreach ($pdo->query("SELECT t.id, t.bill_file_path, t.classification, COALESCE(t.company_name, 'Personal') AS company_name, t.txn_date FROM transactions t WHERE t.bill_file_path IS NOT NULL AND t.bill_file_path != '' AND (t.bill_drive_url IS NULL OR t.bill_drive_url = '')")->fetchAll() as $r) {
-            $path = $resolve_upload($r['bill_file_path'], $BILLS_DIR);
-            if ($path) {
+
+        // Phase 2: Upload pending statements & bills without blocking Google Sheets
+        $uploaded_stmts = 0;
+        $uploaded_bills = 0;
+        $remaining_files = 0;
+        if (($phase === 'all' || $phase === 'files') && $include_files) {
+            $resolve_upload = function ($stored_path, $fallback_dir) {
+                if ($stored_path && file_exists($stored_path)) return $stored_path;
+                $alt = $fallback_dir . '/' . basename((string)$stored_path);
+                return ($stored_path && file_exists($alt)) ? $alt : null;
+            };
+
+            $stmt_files = [];
+            $file_bytes = 0;
+            $max_batch_bytes = 2 * 1024 * 1024;
+            foreach ($pdo->query("SELECT s.id, s.filename, s.stored_path, b.account_name FROM statements s JOIN bank_accounts b ON b.id = s.bank_account_id WHERE (s.drive_file_url IS NULL OR s.drive_file_url = '') ORDER BY s.id ASC")->fetchAll() as $r) {
+                $path = $resolve_upload($r['stored_path'], $STATEMENTS_DIR);
+                if (!$path) continue;
                 $sz = filesize($path);
-                if ($sz > 0 && $sz <= 3 * 1024 * 1024 && ($file_bytes + $sz) <= $max_batch_bytes && count($bill_files) < 8) {
+                if ($sz <= 0 || $sz > 3 * 1024 * 1024) continue;
+                if (count($stmt_files) < 3 && ($file_bytes + $sz) <= $max_batch_bytes) {
+                    $file_bytes += $sz;
+                    $stmt_files[] = $clean_utf8(['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream']);
+                } else {
+                    $remaining_files++;
+                }
+            }
+            $bill_files = [];
+            foreach ($pdo->query("SELECT t.id, t.bill_file_path, t.classification, COALESCE(t.company_name, 'Personal') AS company_name, t.txn_date FROM transactions t WHERE t.bill_file_path IS NOT NULL AND t.bill_file_path != '' AND (t.bill_drive_url IS NULL OR t.bill_drive_url = '') ORDER BY t.id ASC")->fetchAll() as $r) {
+                $path = $resolve_upload($r['bill_file_path'], $BILLS_DIR);
+                if (!$path) continue;
+                $sz = filesize($path);
+                if ($sz <= 0 || $sz > 3 * 1024 * 1024) continue;
+                if (count($bill_files) < 5 && ($file_bytes + $sz) <= $max_batch_bytes) {
                     $file_bytes += $sz;
                     $folder = $r['classification'] === 'brother_advance' ? 'Brother Advances' : $r['company_name'];
-                    $bill_files[] = ['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($path), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+                    $bill_files[] = $clean_utf8(['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($path), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream']);
+                } else {
+                    $remaining_files++;
+                }
+            }
+
+            if (!empty($stmt_files) || !empty($bill_files)) {
+                $file_data = $post_apps_script([
+                    'action' => 'sync_all',
+                    'secret' => $s['apps_script_secret'] ?? '',
+                    'folderId' => $folder_id,
+                    'spreadsheetId' => $ret_sheet_id,
+                    'sheets' => (object)[],
+                    'statementFiles' => $stmt_files,
+                    'billFiles' => $bill_files,
+                ]);
+                $ret_sheet_id = trim((string)($file_data['spreadsheetId'] ?? '')) ?: $ret_sheet_id;
+                $sheet_url = $file_data['spreadsheetUrl'] ?? $sheet_url;
+                $folder_url = $file_data['folderUrl'] ?? $folder_url;
+                foreach ($file_data['uploadedStatements'] ?? [] as $it) {
+                    $uploaded_stmts++;
+                    $pdo->prepare('UPDATE statements SET drive_file_id = ?, drive_file_url = ? WHERE id = ?')->execute([$it['fileId'] ?? '', $it['fileUrl'] ?? '', $it['statement_id']]);
+                }
+                foreach ($file_data['uploadedBills'] ?? [] as $it) {
+                    $uploaded_bills++;
+                    $pdo->prepare('UPDATE transactions SET bill_drive_url = ? WHERE id = ?')->execute([$it['fileUrl'] ?? '', $it['txn_id']]);
+                }
+                if ($uploaded_bills > 0) {
+                    $ledger = $pdo->query("SELECT t.*, b.account_name, b.bank_name, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by ORDER BY t.txn_date DESC, t.id DESC")->fetchAll();
+                    foreach ($chunk_sheets($build_all_sheets()) as $batch_sheets) {
+                        $post_apps_script([
+                            'action' => 'sync_all',
+                            'secret' => $s['apps_script_secret'] ?? '',
+                            'folderId' => $folder_id,
+                            'spreadsheetId' => $ret_sheet_id,
+                            'sheets' => $batch_sheets,
+                        ]);
+                    }
                 }
             }
         }
 
-        $backup_snap = export_backup_snapshot_php($pdo);
-        $payload = [
-            'action' => 'sync_all',
-            'secret' => $s['apps_script_secret'] ?? '',
-            'folderId' => $folder_id,
-            'spreadsheetId' => trim((string)($s['google_spreadsheet_id'] ?? '')) ?: DEFAULT_SPREADSHEET_ID,
-            'sheets' => $sheets,
-            'statementFiles' => $stmt_files,
-            'billFiles' => $bill_files,
-            'backupSnapshotJson' => json_encode($backup_snap, JSON_UNESCAPED_UNICODE),
-        ];
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_TIMEOUT => 90,
-        ]);
-        $resp = curl_exec($ch);
-        $err = curl_error($ch);
-        $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-        if ($err) json_err("Apps Script sync failed: $err");
-        $data = json_decode((string)$resp, true);
-        if (!is_array($data)) json_err("Unexpected response (HTTP $http_code) from Google Apps Script.");
-        if (empty($data['ok'])) json_err($data['error'] ?? 'Apps Script sync error');
-
         $now = utc_now();
-        foreach ($data['uploadedStatements'] ?? [] as $it) {
-            $pdo->prepare('UPDATE statements SET drive_file_id = ?, drive_file_url = ? WHERE id = ?')->execute([$it['fileId'] ?? '', $it['fileUrl'] ?? '', $it['statement_id']]);
-        }
-        foreach ($data['uploadedBills'] ?? [] as $it) {
-            $pdo->prepare('UPDATE transactions SET bill_drive_url = ? WHERE id = ?')->execute([$it['fileUrl'] ?? '', $it['txn_id']]);
-        }
-        $ret_sheet_id = trim((string)($data['spreadsheetId'] ?? ''));
         if ($ret_sheet_id !== '') {
             $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('google_spreadsheet_id', ?)")->execute([$ret_sheet_id]);
         }
-        $pdo->prepare('UPDATE transactions SET synced_to_sheet = 1, synced_at = ?')->execute([$now]);
+        if ($phase === 'all' || $phase === 'sheets') {
+            $pdo->prepare('UPDATE transactions SET synced_to_sheet = 1, synced_at = ?')->execute([$now]);
+        }
+        $tab_count = count($all_sheets);
+        $msg = $phase === 'sheets'
+            ? ('Synced ' . count($ledger) . " transactions across $tab_count Google Sheet tabs + cloud backup!")
+            : ($phase === 'files'
+                ? "Uploaded $uploaded_stmts statement(s) & $uploaded_bills bill(s) to Google Drive!"
+                : ('Synced ' . count($ledger) . " transactions across $tab_count Google Sheet tabs, files & cloud backup!"));
         $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_at', ?)")->execute([$now]);
-        $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_status', ?)")->execute(['Synced ' . count($ledger) . ' txns']);
+        $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_status', ?)")->execute([$msg]);
+        log_audit($pdo, $user['id'], $user['email'], 'google_sync', $msg);
         json_out([
             'ok' => true,
-            'message' => 'Synced ' . count($ledger) . ' transactions, all CA tabs & cloud backup to Google Drive & Sheets!',
+            'phase' => $phase,
+            'message' => $msg,
+            'synced_rows' => count($ledger),
+            'synced_tabs' => $tab_count,
+            'uploaded_statements' => $uploaded_stmts,
+            'uploaded_bills' => $uploaded_bills,
+            'remaining_files' => $remaining_files,
             'spreadsheet_id' => $ret_sheet_id,
-            'spreadsheet_url' => $data['spreadsheetUrl'] ?? '',
-            'folder_url' => $data['folderUrl'] ?? '',
+            'spreadsheet_url' => $sheet_url ?: ($ret_sheet_id ? "https://docs.google.com/spreadsheets/d/$ret_sheet_id/edit" : ''),
+            'folder_url' => $folder_url,
         ]);
     }
 

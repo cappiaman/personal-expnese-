@@ -754,18 +754,32 @@ def _build_sheet_payload(conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
-def _collect_pending_files(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _collect_pending_files(
+    conn: sqlite3.Connection,
+    max_batch_bytes: int = 2 * 1024 * 1024,
+    max_statements: int = 3,
+    max_bills: int = 5,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     statements_to_upload = []
+    total_bytes = 0
+    remaining = 0
     for row in conn.execute(
         """
         SELECT s.id, s.filename, s.stored_path, b.account_name
         FROM statements s
         JOIN bank_accounts b ON b.id = s.bank_account_id
         WHERE (s.drive_file_url IS NULL OR s.drive_file_url = '')
+        ORDER BY s.id ASC
         """
     ).fetchall():
         p = Path(row["stored_path"])
-        if p.exists() and p.stat().st_size <= 8 * 1024 * 1024:
+        if not p.exists():
+            continue
+        size = p.stat().st_size
+        if size <= 0 or size > 3 * 1024 * 1024:
+            continue
+        if len(statements_to_upload) < max_statements and (total_bytes + size) <= max_batch_bytes:
+            total_bytes += size
             statements_to_upload.append(
                 {
                     "statement_id": row["id"],
@@ -775,6 +789,8 @@ def _collect_pending_files(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any
                     "mime_type": _guess_mime(p.suffix),
                 }
             )
+        else:
+            remaining += 1
 
     bills_to_upload = []
     for row in conn.execute(
@@ -784,10 +800,17 @@ def _collect_pending_files(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any
         FROM transactions t
         WHERE t.bill_file_path IS NOT NULL AND t.bill_file_path != ''
           AND (t.bill_drive_url IS NULL OR t.bill_drive_url = '')
+        ORDER BY t.id ASC
         """
     ).fetchall():
         p = Path(row["bill_file_path"])
-        if p.exists() and p.stat().st_size <= 8 * 1024 * 1024:
+        if not p.exists():
+            continue
+        size = p.stat().st_size
+        if size <= 0 or size > 3 * 1024 * 1024:
+            continue
+        if len(bills_to_upload) < max_bills and (total_bytes + size) <= max_batch_bytes:
+            total_bytes += size
             folder_bucket = "Brother Advances" if row["classification"] == "brother_advance" else row["company_name"]
             bills_to_upload.append(
                 {
@@ -798,8 +821,10 @@ def _collect_pending_files(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any
                     "mime_type": _guess_mime(p.suffix),
                 }
             )
+        else:
+            remaining += 1
 
-    return statements_to_upload, bills_to_upload
+    return statements_to_upload, bills_to_upload, remaining
 
 
 def _guess_mime(suffix: str) -> str:
@@ -816,25 +841,40 @@ def _guess_mime(suffix: str) -> str:
     }.get(ext, "application/octet-stream")
 
 
-def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict[str, Any]:
+def _extract_google_id(raw: str) -> str:
+    val = (raw or "").strip()
+    m_folder = re.search(r"/folders/([a-zA-Z0-9_-]+)", val)
+    if m_folder:
+        return m_folder.group(1)
+    m_sheet = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", val)
+    if m_sheet:
+        return m_sheet.group(1)
+    return val
+
+
+def sync_to_google(conn: sqlite3.Connection, include_files: bool = True, phase: str = "all") -> Dict[str, Any]:
     settings = get_settings_dict(conn)
     mode = settings.get("google_sync_mode", "apps_script")
-    folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
-    spreadsheet_id = (settings.get("google_spreadsheet_id") or DEFAULT_SPREADSHEET_ID).strip()
+    folder_id = _extract_google_id(settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID)
+    spreadsheet_id = _extract_google_id(settings.get("google_spreadsheet_id") or DEFAULT_SPREADSHEET_ID)
     settings["google_drive_folder_id"] = folder_id
     settings["google_spreadsheet_id"] = spreadsheet_id
 
     if mode == "disabled":
         raise ValueError("Google Sync is disabled in Admin Settings.")
 
+    norm_phase = (phase or "all").strip().lower()
+    if norm_phase not in ("all", "sheets", "files"):
+        norm_phase = "all"
+
     if mode == "apps_script":
         script_url = (settings.get("apps_script_url") or DEFAULT_APPS_SCRIPT_URL).strip()
         settings["apps_script_url"] = script_url
-        result = _sync_via_apps_script(conn, settings, include_files)
+        result = _sync_via_apps_script(conn, settings, include_files, phase=norm_phase)
     elif mode == "service_account":
         if not folder_id:
             raise ValueError("Google Drive Folder ID is required for Service Account sync.")
-        result = _sync_via_service_account(conn, settings, include_files)
+        result = _sync_via_service_account(conn, settings, include_files and norm_phase != "sheets")
     else:
         raise ValueError(f"Unknown sync mode: {mode}")
 
@@ -845,7 +885,8 @@ def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict
         )
 
     now = utc_now_iso()
-    conn.execute("UPDATE transactions SET synced_to_sheet = 1, synced_at = ?", (now,))
+    if norm_phase in ("all", "sheets"):
+        conn.execute("UPDATE transactions SET synced_to_sheet = 1, synced_at = ?", (now,))
     conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_at', ?)", (now,))
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_status', ?)",
@@ -907,78 +948,148 @@ def restore_from_google(conn: sqlite3.Connection) -> Dict[str, Any]:
     raise ValueError("Google Sync is disabled.")
 
 
-def _sync_via_apps_script(
-    conn: sqlite3.Connection, settings: Dict[str, str], include_files: bool
-) -> Dict[str, Any]:
-    payload_data = _build_sheet_payload(conn)
-    statements_files, bill_files = _collect_pending_files(conn) if include_files else ([], [])
-
-    excel_b64 = ""
-    if include_files:
-        excel_b64 = base64.b64encode(build_clean_excel_bytes(conn)).decode("ascii")
-
-    snapshot_json = json.dumps(export_backup_snapshot(conn), ensure_ascii=False)
-
-    body = {
-        "action": "sync_all",
-        "secret": settings.get("apps_script_secret", ""),
-        "folderId": (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip(),
-        "spreadsheetId": settings.get("google_spreadsheet_id", "").strip(),
-        "sheets": payload_data["sheets"],
-        "statementFiles": statements_files,
-        "billFiles": bill_files,
-        "summaryWorkbookBase64": excel_b64,
-        "summaryWorkbookName": f"AccountsFlow_CA_Report_{utc_now_iso()[:10]}.xlsx",
-        "backupSnapshotJson": snapshot_json,
-    }
-
-    with httpx.Client(timeout=60.0, follow_redirects=True) as client:
-        resp = client.post(settings["apps_script_url"].strip(), json=body)
+def _post_apps_script(url: str, body: Dict[str, Any], timeout: float = 120.0) -> Dict[str, Any]:
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        resp = client.post(url, json=body)
         if resp.status_code >= 400:
             raise RuntimeError(f"Apps Script returned HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Apps Script returned non-JSON response (HTTP {resp.status_code}): {resp.text[:250]}"
+            ) from exc
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError((data or {}).get("error") or "Apps Script sync returned an error.")
+    return data
 
-    if not data.get("ok"):
-        raise RuntimeError(data.get("error") or "Apps Script sync returned an error.")
 
-    for item in data.get("uploadedStatements", []):
-        conn.execute(
-            "UPDATE statements SET drive_file_id = ?, drive_file_url = ? WHERE id = ?",
-            (item.get("fileId", ""), item.get("fileUrl", ""), item["statement_id"]),
-        )
-    new_bills = data.get("uploadedBills", [])
-    for item in new_bills:
-        conn.execute(
-            "UPDATE transactions SET bill_drive_url = ? WHERE id = ?",
-            (item.get("fileUrl", ""), item["txn_id"]),
-        )
+def _chunk_sheet_dicts(sheets_dict: Dict[str, List[List[Any]]], max_rows_per_batch: int = 800, max_tabs_per_batch: int = 4) -> List[Dict[str, List[List[Any]]]]:
+    batches: List[Dict[str, List[List[Any]]]] = []
+    cur: Dict[str, List[List[Any]]] = {}
+    cur_rows = 0
+    for tab_name, rows in sheets_dict.items():
+        rlen = len(rows)
+        if cur and (len(cur) >= max_tabs_per_batch or (cur_rows + rlen) > max_rows_per_batch):
+            batches.append(cur)
+            cur = {}
+            cur_rows = 0
+        cur[tab_name] = rows
+        cur_rows += rlen
+    if cur:
+        batches.append(cur)
+    return batches or [{}]
 
-    returned_sheet_id = (data.get("spreadsheetId") or "").strip()
 
-    # Refresh sheets once if newly uploaded bill URLs were written so Bill Drive Link is populated immediately
-    if new_bills:
-        refreshed = _build_sheet_payload(conn)
-        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
-            client.post(
-                settings["apps_script_url"].strip(),
-                json={
-                    "action": "sync_all",
-                    "secret": settings.get("apps_script_secret", ""),
-                    "folderId": body["folderId"],
-                    "spreadsheetId": returned_sheet_id or body["spreadsheetId"],
-                    "sheets": refreshed["sheets"],
-                },
+def _sync_via_apps_script(
+    conn: sqlite3.Connection,
+    settings: Dict[str, str],
+    include_files: bool,
+    phase: str = "all",
+) -> Dict[str, Any]:
+    script_url = settings["apps_script_url"].strip()
+    secret = settings.get("apps_script_secret", "")
+    folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
+    spreadsheet_id = (settings.get("google_spreadsheet_id") or DEFAULT_SPREADSHEET_ID).strip()
+
+    payload_data = _build_sheet_payload(conn)
+    returned_sheet_id = spreadsheet_id
+    spreadsheet_url = ""
+    folder_url = ""
+
+    # Phase 1: Always sync sheet tabs + cloud backup snapshot cleanly in right-sized batches first
+    if phase in ("all", "sheets"):
+        snapshot_json = json.dumps(export_backup_snapshot(conn), ensure_ascii=False)
+        sheet_batches = _chunk_sheet_dicts(payload_data["sheets"])
+        for idx, batch_sheets in enumerate(sheet_batches):
+            body: Dict[str, Any] = {
+                "action": "sync_all",
+                "secret": secret,
+                "folderId": folder_id,
+                "spreadsheetId": returned_sheet_id,
+                "sheets": batch_sheets,
+            }
+            if idx == 0:
+                body["backupSnapshotJson"] = snapshot_json
+            data = _post_apps_script(script_url, body)
+            returned_sheet_id = (data.get("spreadsheetId") or returned_sheet_id).strip()
+            spreadsheet_url = data.get("spreadsheetUrl") or spreadsheet_url
+            folder_url = data.get("folderUrl") or folder_url
+
+    uploaded_statements = 0
+    new_bills: List[Dict[str, Any]] = []
+    remaining_files = 0
+
+    # Phase 2: Upload pending raw statement files, bills, and formatted .xlsx workbook cleanly
+    if phase in ("all", "files") and include_files:
+        statements_files, bill_files, remaining_files = _collect_pending_files(conn)
+        excel_b64 = base64.b64encode(build_clean_excel_bytes(conn)).decode("ascii")
+        file_body = {
+            "action": "sync_all",
+            "secret": secret,
+            "folderId": folder_id,
+            "spreadsheetId": returned_sheet_id,
+            "sheets": {},
+            "statementFiles": statements_files,
+            "billFiles": bill_files,
+            "summaryWorkbookBase64": excel_b64,
+            "summaryWorkbookName": f"AccountsFlow_CA_Report_{utc_now_iso()[:10]}.xlsx",
+        }
+        data = _post_apps_script(script_url, file_body)
+        returned_sheet_id = (data.get("spreadsheetId") or returned_sheet_id).strip()
+        spreadsheet_url = data.get("spreadsheetUrl") or spreadsheet_url
+        folder_url = data.get("folderUrl") or folder_url
+
+        up_stmts = data.get("uploadedStatements", [])
+        uploaded_statements = len(up_stmts)
+        for item in up_stmts:
+            conn.execute(
+                "UPDATE statements SET drive_file_id = ?, drive_file_url = ? WHERE id = ?",
+                (item.get("fileId", ""), item.get("fileUrl", ""), item["statement_id"]),
             )
+        new_bills = data.get("uploadedBills", [])
+        for item in new_bills:
+            conn.execute(
+                "UPDATE transactions SET bill_drive_url = ? WHERE id = ?",
+                (item.get("fileUrl", ""), item["txn_id"]),
+            )
+
+        # Refresh sheet rows if newly uploaded bill URLs need to appear in Bill Drive Link column
+        if new_bills:
+            refreshed = _build_sheet_payload(conn)
+            for batch_sheets in _chunk_sheet_dicts(refreshed["sheets"]):
+                _post_apps_script(
+                    script_url,
+                    {
+                        "action": "sync_all",
+                        "secret": secret,
+                        "folderId": folder_id,
+                        "spreadsheetId": returned_sheet_id,
+                        "sheets": batch_sheets,
+                    },
+                )
+
+    tab_count = len(payload_data["sheets"])
+    if phase == "sheets":
+        msg = f"Synced {payload_data['ledger_count']} transactions across {tab_count} Google Sheet tabs + Cloud Backup!"
+    elif phase == "files":
+        msg = f"Uploaded {uploaded_statements} statement(s), {len(new_bills)} bill(s) & CA Excel report to Google Drive!"
+    else:
+        msg = f"Synced {payload_data['ledger_count']} transactions across {tab_count} Google Sheet tabs, files & cloud backup!"
 
     return {
         "ok": True,
         "mode": "apps_script",
-        "message": f"Synced {payload_data['ledger_count']} transactions, bills & cloud backup to Google Drive & Sheets!",
-        "uploaded_statements": len(data.get("uploadedStatements", [])),
+        "phase": phase,
+        "message": msg,
+        "synced_rows": payload_data["ledger_count"],
+        "synced_tabs": tab_count,
+        "uploaded_statements": uploaded_statements,
         "uploaded_bills": len(new_bills),
+        "remaining_files": remaining_files,
         "spreadsheet_id": returned_sheet_id,
-        "spreadsheet_url": data.get("spreadsheetUrl", ""),
-        "folder_url": data.get("folderUrl", ""),
+        "spreadsheet_url": spreadsheet_url or (f"https://docs.google.com/spreadsheets/d/{returned_sheet_id}/edit" if returned_sheet_id else ""),
+        "folder_url": folder_url,
     }
 
 

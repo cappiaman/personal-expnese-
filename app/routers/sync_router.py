@@ -151,10 +151,14 @@ def reupload_parsed_excel(
 
 
 @router.post("/sync/google")
-def trigger_google_sync(include_files: bool = True, user=Depends(require_authorized_user)):
+def trigger_google_sync(
+    include_files: bool = True,
+    phase: str = "all",
+    user=Depends(require_authorized_user),
+):
     with db_session() as conn:
         try:
-            result = sync_to_google(conn, include_files=include_files)
+            result = sync_to_google(conn, include_files=include_files, phase=phase)
             log_audit(conn, user["id"], user["email"], "google_sync", result.get("message", "OK"))
         except Exception as exc:
             log_audit(conn, user["id"], user["email"], "google_sync_failed", str(exc)[:240])

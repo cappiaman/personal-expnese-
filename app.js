@@ -2139,15 +2139,62 @@ async function loadAdminAudit() {
 }
 
 /* ================= GOOGLE SYNC, CA EXCEL, CA PDF, RE-UPLOAD ================= */
-async function syncGoogleNow() {
+async function syncGoogleNow(ev) {
+  const triggerBtn = (ev && ev.currentTarget) || (typeof event !== 'undefined' && event && event.currentTarget) || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Syncing Sheets...';
+  }
+  const statusEl = $('sync-live-status');
+  const setStatus = (txt, cls = 'muted small') => {
+    if (statusEl) {
+      statusEl.textContent = txt;
+      statusEl.className = cls;
+    }
+  };
   try {
-    toast('Syncing clean data, bills & cloud backup to Google Drive & Sheets...');
-    const res = await api('/api/sync/google', { method: 'POST' });
-    toast(res.message || 'Synced to Google Drive & Sheets!', 'success');
+    setStatus('Step 1/2: Pushing all transactions, tabs & cloud backup to Google Sheet...');
+    toast('Step 1/2: Syncing transactions & CA tabs to Google Sheet...');
+    const sheetsRes = await api('/api/sync/google?phase=sheets', { method: 'POST' });
+
+    if (sheetsRes.spreadsheet_url && $('btn-sync-open-sheet')) {
+      $('btn-sync-open-sheet').href = sheetsRes.spreadsheet_url;
+    }
+    if (sheetsRes.spreadsheet_url && $('btn-open-google-sheet')) {
+      $('btn-open-google-sheet').href = sheetsRes.spreadsheet_url;
+      $('btn-open-google-sheet').classList.remove('hidden');
+    }
+
+    if (triggerBtn) triggerBtn.textContent = 'Uploading Drive Files...';
+    setStatus('Step 2/2: Uploading attached bills & statements to Google Drive...');
+    let finalMsg = sheetsRes.message || 'Synced to Google Sheet!';
+    try {
+      const filesRes = await api('/api/sync/google?phase=files', { method: 'POST' });
+      const extraStmts = Number(filesRes.uploaded_statements || 0);
+      const extraBills = Number(filesRes.uploaded_bills || 0);
+      const rem = Number(filesRes.remaining_files || 0);
+      if (extraStmts || extraBills || rem) {
+        finalMsg = `${sheetsRes.synced_rows ?? ''} rows synced to ${sheetsRes.synced_tabs || ''} Sheet tabs · Uploaded ${extraStmts} statement(s) & ${extraBills} bill(s)${rem ? ` (${rem} more queued — click Sync again)` : ''}`;
+      }
+      setStatus(finalMsg, 'small text-green');
+      toast(finalMsg, 'success');
+    } catch (fileErr) {
+      const warnMsg = `Google Sheet updated (${sheetsRes.synced_rows ?? 0} rows across ${sheetsRes.synced_tabs || ''} tabs), but Drive file upload hit an issue: ${fileErr.message}`;
+      setStatus(warnMsg, 'small text-amber');
+      toast(warnMsg, 'error');
+    }
+
     await loadWorkspaceData();
     if (state.user && state.user.role === 'admin') await loadAdminSettings();
   } catch (err) {
+    setStatus(`Sync failed: ${err.message}`, 'small text-red');
     toast(err.message, 'error');
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
   }
 }
 window.syncGoogleNow = syncGoogleNow;

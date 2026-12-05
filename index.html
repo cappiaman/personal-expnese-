@@ -769,7 +769,7 @@
             <h3>All transactions in this queue are tagged!</h3>
             <p class="muted">Your Company, Brother, Personal &amp; Credit Card dashboards are updated.</p>
             <div class="row-gap center">
-              <button class="btn btn-accent" onclick="syncGoogleNow()" type="button">Sync to Google Drive &amp; Sheets</button>
+              <button class="btn btn-accent" onclick="syncGoogleNow(event)" type="button">Sync to Google Drive &amp; Sheets</button>
               <button class="btn btn-primary" onclick="downloadPdfNow(state.currentStatementFilter)" type="button">Export CA PDF</button>
               <button class="btn btn-secondary" onclick="downloadExcelNow(state.currentStatementFilter)" type="button">Export CA Excel</button>
               <button id="btn-complete-to-list" class="btn btn-secondary" type="button">Browse List View</button>
@@ -1091,9 +1091,12 @@
             <p class="muted small">
               Uploads attached bills, raw statements, and updates all 7 clean CA tabs in your connected Google Spreadsheet &amp; Drive Folder.
             </p>
-            <div class="row-gap">
-              <button class="btn btn-accent" onclick="syncGoogleNow()" type="button">Sync Bills &amp; Transactions to Google Now</button>
+            <div class="row-gap" style="flex-wrap:wrap">
+              <button class="btn btn-accent" onclick="syncGoogleNow(event)" type="button">Sync Bills &amp; Transactions to Google Now</button>
+              <a id="btn-sync-open-sheet" class="btn btn-secondary" href="https://docs.google.com/spreadsheets/d/1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY/edit" target="_blank" rel="noopener">Open Google Sheet ↗</a>
+              <a class="btn btn-ghost" href="https://drive.google.com/drive/folders/1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI" target="_blank" rel="noopener">Open Drive Folder ↗</a>
             </div>
+            <div id="sync-live-status" class="muted small">Ready to sync all transactions &amp; CA tabs into AccountsFlow Master Ledger.</div>
           </div>
 
           <div class="card stack-md">
