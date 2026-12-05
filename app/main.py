@@ -43,7 +43,7 @@ app.include_router(sync_router.router)
 
 @app.get("/api/health")
 def health_check():
-    return {"ok": True}
+    return {"ok": True, "runtime": "python"}
 
 
 def _root_file(filename: str) -> Path:
@@ -65,6 +65,11 @@ def serve_styles():
 @app.get("/static/app.js")
 def serve_app_js():
     return FileResponse(_root_file("app.js"), media_type="application/javascript")
+
+
+@app.get("/client_parser.js")
+def serve_client_parser_js():
+    return FileResponse(_root_file("client_parser.js"), media_type="application/javascript")
 
 
 @app.get("/config.js")

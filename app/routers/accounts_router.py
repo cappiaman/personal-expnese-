@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -396,14 +397,13 @@ def recalculate_account_currency(
     return {"ok": True, "updated_count": updated, "currency_code": cur_code, "exchange_rate": body.exchange_rate}
 
 
-def _resolve_or_create_account_for_file(
+def _resolve_account_from_signals(
     conn,
     user: Dict[str, Any],
     filename: str,
-    raw_bytes: bytes,
+    signals: Dict[str, Any],
     auto_create_missing: bool = True,
 ) -> Tuple[Dict[str, Any], bool, str]:
-    signals = detect_statement_source_signals(filename, raw_bytes)
     accounts = [
         dict(r)
         for r in conn.execute("SELECT * FROM bank_accounts ORDER BY id ASC").fetchall()
@@ -414,8 +414,13 @@ def _resolve_or_create_account_for_file(
     best_score = -999
     best_reasons: List[str] = []
 
-    meta_lower = signals["combined_meta"].lower()
-    provider_lower = (signals["detected_provider"] or "").lower()
+    meta_lower = str(signals.get("combined_meta") or filename).lower()
+    provider_lower = str(signals.get("detected_provider") or "").lower()
+    last4_candidates = signals.get("last4_candidates") or []
+    primary_last4 = signals.get("primary_last4")
+    detected_kind = signals.get("detected_kind") or "bank_account"
+    kind_reason = signals.get("kind_reason") or detected_kind
+    suggested_name = signals.get("suggested_name") or filename
 
     for acc in accounts:
         score = 0
@@ -425,13 +430,13 @@ def _resolve_or_create_account_for_file(
         acc_bank = (acc.get("bank_name") or "").strip().lower()
         acc_name = (acc.get("account_name") or "").strip().lower()
 
-        if acc_last4 and acc_last4 in signals["last4_candidates"]:
+        if acc_last4 and acc_last4 in last4_candidates:
             score += 100
             reasons.append(f"Matched last 4 digits ••••{acc_last4}")
-        elif acc_last4 and signals["primary_last4"] and acc_last4 != signals["primary_last4"]:
+        elif acc_last4 and primary_last4 and acc_last4 != primary_last4:
             score -= 60
 
-        if acc_kind == signals["detected_kind"]:
+        if acc_kind == detected_kind:
             score += 40
             reasons.append(f"Matched type ({acc_kind})")
         else:
@@ -452,13 +457,13 @@ def _resolve_or_create_account_for_file(
             best_account = acc
             best_reasons = reasons
 
-    threshold = 40 if signals["detected_kind"] in ("paytm", "cred") else 50
+    threshold = 40 if detected_kind in ("paytm", "cred") else 50
     if best_account and best_score >= threshold:
-        return best_account, False, "; ".join(best_reasons) or signals["kind_reason"]
+        return best_account, False, "; ".join(best_reasons) or kind_reason
 
     if not auto_create_missing:
         raise ValueError(
-            f"Could not match '{filename}' ({signals['suggested_name']}) to an existing source."
+            f"Could not match '{filename}' ({suggested_name}) to an existing source."
         )
 
     now = utc_now_iso()
@@ -471,10 +476,10 @@ def _resolve_or_create_account_for_file(
         VALUES (?, ?, ?, ?, 'mixed', NULL, 'INR', ?, ?)
         """,
         (
-            signals["suggested_name"],
-            signals["detected_provider"],
-            signals["primary_last4"],
-            signals["detected_kind"],
+            suggested_name,
+            signals.get("detected_provider") or "Bank",
+            primary_last4,
+            detected_kind,
             user["id"],
             now,
         ),
@@ -486,39 +491,52 @@ def _resolve_or_create_account_for_file(
         user["id"],
         user["email"],
         "account_auto_created",
-        f"{signals['suggested_name']} ({signals['detected_kind']})",
+        f"{suggested_name} ({detected_kind})",
     )
-    return new_acc, True, f"Auto-created from {signals['kind_reason']}"
+    return new_acc, True, f"Auto-created from {kind_reason}"
 
 
-def _ingest_statement(
+def _resolve_or_create_account_for_file(
+    conn,
+    user: Dict[str, Any],
+    filename: str,
+    raw_bytes: bytes,
+    auto_create_missing: bool = True,
+) -> Tuple[Dict[str, Any], bool, str]:
+    signals = detect_statement_source_signals(filename, raw_bytes)
+    return _resolve_account_from_signals(conn, user, filename, signals, auto_create_missing)
+
+
+def _store_and_insert_statement(
     conn,
     account: Dict[str, Any],
     original_name: str,
-    raw_bytes: bytes,
+    file_type: str,
+    file_hash: str,
+    raw_bytes: Optional[bytes],
+    parsed_txns: List[Dict[str, Any]],
     user: Dict[str, Any],
 ) -> Dict[str, Any]:
     bank_account_id = account["id"]
-    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    if file_hash:
+        dup_file = conn.execute(
+            "SELECT id, filename, uploaded_at FROM statements WHERE bank_account_id = ? AND file_hash = ?",
+            (bank_account_id, file_hash),
+        ).fetchone()
+        if dup_file:
+            raise FileExistsError(
+                f"Duplicate statement blocked: '{dup_file['filename']}' with identical contents was already uploaded to {account['account_name']} on {dup_file['uploaded_at'][:10]}."
+            )
 
-    dup_file = conn.execute(
-        "SELECT id, filename, uploaded_at FROM statements WHERE bank_account_id = ? AND file_hash = ?",
-        (bank_account_id, file_hash),
-    ).fetchone()
-    if dup_file:
-        raise FileExistsError(
-            f"Duplicate statement blocked: '{dup_file['filename']}' with identical contents was already uploaded to {account['account_name']} on {dup_file['uploaded_at'][:10]}."
-        )
-
-    source_kind = account.get("account_kind") or "bank_account"
-    file_type, parsed_txns = parse_bank_statement(original_name, raw_bytes, bank_account_id, account_kind=source_kind)
     if not parsed_txns:
         raise ValueError("No transactions were found in the uploaded statement.")
 
+    source_kind = account.get("account_kind") or "bank_account"
     now = utc_now_iso()
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", original_name)
     stored_path = STATEMENTS_DIR / f"{bank_account_id}_{now.replace(':', '-')}_{safe_name}"
-    stored_path.write_bytes(raw_bytes)
+    if raw_bytes:
+        stored_path.write_bytes(raw_bytes)
 
     dates = sorted(t["txn_date"] for t in parsed_txns if t.get("txn_date"))
     period_start = dates[0] if dates else None
@@ -552,17 +570,31 @@ def _ingest_statement(
     imported = 0
     duplicates = 0
     cross_duplicates = 0
+    occurrences: Dict[str, int] = {}
 
     for txn in parsed_txns:
+        amount = round(float(txn.get("amount") or 0.0), 2)
+        if amount <= 0:
+            continue
+        direction = txn.get("direction") or "DEBIT"
+        txn_date = txn.get("txn_date") or now[:10]
+        raw_narration = str(txn.get("raw_narration") or "Transaction")
+        ref_no = (txn.get("reference_no") or "").strip()
+
+        dedup_hash = txn.get("dedup_hash")
+        if not dedup_hash:
+            sig_key = f"{bank_account_id}|{txn_date}|{direction}|{amount:.2f}|{(ref_no or raw_narration.lower())[:120]}"
+            occurrences[sig_key] = occurrences.get(sig_key, 0) + 1
+            dedup_hash = hashlib.sha256(f"{sig_key}#{occurrences[sig_key]}".encode("utf-8")).hexdigest()
+
         exists = conn.execute(
             "SELECT id FROM transactions WHERE dedup_hash = ?",
-            (txn["dedup_hash"],),
+            (dedup_hash,),
         ).fetchone()
         if exists:
             duplicates += 1
             continue
 
-        ref_no = (txn.get("reference_no") or "").strip()
         if len(ref_no) >= 8:
             cross_match = conn.execute(
                 """
@@ -575,7 +607,7 @@ def _ingest_statement(
                   AND ABS(JULIANDAY(txn_date) - JULIANDAY(?)) <= 2
                 LIMIT 1
                 """,
-                (ref_no, txn["direction"], txn["amount"], bank_account_id, txn["txn_date"]),
+                (ref_no, direction, amount, bank_account_id, txn_date),
             ).fetchone()
             if cross_match:
                 cross_duplicates += 1
@@ -613,7 +645,7 @@ def _ingest_statement(
                 )
                 continue
 
-        suggested_mode = txn["suggested_payment_mode"]
+        suggested_mode = txn.get("suggested_payment_mode") or "Other"
         if source_kind == "credit_card" and suggested_mode not in ("UPI", "Card"):
             suggested_mode = "Card"
         elif source_kind == "paytm" and suggested_mode == "Other":
@@ -638,21 +670,21 @@ def _ingest_statement(
                 bank_account_id,
                 source_kind,
                 source_kind,
-                txn["txn_date"],
-                txn["value_date"],
-                txn["raw_narration"],
-                txn["direction"],
-                txn["amount"],
+                txn_date,
+                txn.get("value_date"),
+                raw_narration,
+                direction,
+                amount,
                 txn.get("original_currency", "INR"),
-                txn.get("original_amount", txn["amount"]),
+                txn.get("original_amount", amount),
                 txn.get("exchange_rate", 1.0),
-                txn["closing_balance"],
-                txn["reference_no"],
-                txn["upi_id"],
-                txn["extracted_payee"],
-                txn["detected_mode"],
-                txn["extra_metadata_json"],
-                txn["dedup_hash"],
+                txn.get("closing_balance"),
+                ref_no or None,
+                txn.get("upi_id"),
+                txn.get("extracted_payee"),
+                txn.get("detected_mode"),
+                txn.get("extra_metadata_json") or "{}",
+                dedup_hash,
                 init_class,
                 suggested_mode,
                 now,
@@ -679,6 +711,28 @@ def _ingest_statement(
         "cross_duplicate_count": cross_duplicates,
         "total_parsed": len(parsed_txns),
     }
+
+
+def _ingest_statement(
+    conn,
+    account: Dict[str, Any],
+    original_name: str,
+    raw_bytes: bytes,
+    user: Dict[str, Any],
+) -> Dict[str, Any]:
+    bank_account_id = account["id"]
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    dup_file = conn.execute(
+        "SELECT id, filename, uploaded_at FROM statements WHERE bank_account_id = ? AND file_hash = ?",
+        (bank_account_id, file_hash),
+    ).fetchone()
+    if dup_file:
+        raise FileExistsError(
+            f"Duplicate statement blocked: '{dup_file['filename']}' with identical contents was already uploaded to {account['account_name']} on {dup_file['uploaded_at'][:10]}."
+        )
+    source_kind = account.get("account_kind") or "bank_account"
+    file_type, parsed_txns = parse_bank_statement(original_name, raw_bytes, bank_account_id, account_kind=source_kind)
+    return _store_and_insert_statement(conn, account, original_name, file_type, file_hash, raw_bytes, parsed_txns, user)
 
 
 @router.post("/statements/upload", status_code=status.HTTP_201_CREATED)
@@ -815,6 +869,129 @@ async def upload_statement_batch(
     return {
         "results": results,
         "total_files": len(files),
+        "total_imported": total_imported,
+        "total_duplicates": total_duplicates,
+        "total_cross_duplicates": total_cross_duplicates,
+    }
+
+
+class ParsedFilePayload(BaseModel):
+    filename: str
+    file_type: str = "csv"
+    file_hash: str = ""
+    base64_content: str = ""
+    signals: Dict[str, Any] = Field(default_factory=dict)
+    transactions: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ImportParsedBatchRequest(BaseModel):
+    account_mode: str = "auto"
+    auto_create_missing: bool = True
+    files: List[ParsedFilePayload] = Field(default_factory=list)
+
+
+@router.post("/statements/import-parsed-batch", status_code=status.HTTP_201_CREATED)
+def import_parsed_batch(
+    body: ImportParsedBatchRequest,
+    user=Depends(require_authorized_user),
+):
+    """Ingest statement transactions already parsed client-side (CSV/Excel/PDF)."""
+    if not body.files:
+        raise HTTPException(status_code=400, detail="No statement files provided.")
+
+    results: List[Dict[str, Any]] = []
+    total_imported = 0
+    total_duplicates = 0
+    total_cross_duplicates = 0
+
+    for item in body.files:
+        original_name = Path(item.filename or "statement.csv").name
+        if not item.transactions:
+            results.append({
+                "filename": original_name,
+                "status": "error",
+                "error": "No transactions parsed in file",
+                "imported_count": 0,
+                "duplicate_count": 0,
+                "cross_duplicate_count": 0,
+            })
+            continue
+
+        raw_bytes: Optional[bytes] = None
+        if item.base64_content:
+            try:
+                raw_bytes = base64.b64decode(item.base64_content)
+            except Exception:
+                raw_bytes = None
+
+        with db_session() as conn:
+            account = None
+            try:
+                auto_created = False
+                match_reason = "Manually selected source"
+                if body.account_mode.strip().lower() == "auto":
+                    account, auto_created, match_reason = _resolve_account_from_signals(
+                        conn, user, original_name, item.signals or {}, body.auto_create_missing
+                    )
+                else:
+                    acc_id = int(body.account_mode)
+                    if not user_can_access_account(user, acc_id):
+                        raise PermissionError("Access denied to selected account")
+                    account = row_to_dict(conn.execute("SELECT * FROM bank_accounts WHERE id = ?", (acc_id,)).fetchone())
+                    if not account:
+                        raise ValueError("Selected source not found")
+
+                res = _store_and_insert_statement(
+                    conn,
+                    account,
+                    original_name,
+                    item.file_type or "csv",
+                    item.file_hash or "",
+                    raw_bytes,
+                    item.transactions,
+                    user,
+                )
+                total_imported += res["imported_count"]
+                total_duplicates += res["duplicate_count"]
+                total_cross_duplicates += res["cross_duplicate_count"]
+                results.append({
+                    "filename": original_name,
+                    "status": "imported",
+                    "statement_id": res["statement"]["id"],
+                    "account_id": account["id"],
+                    "account_name": account["account_name"],
+                    "account_kind": account.get("account_kind") or "bank_account",
+                    "auto_created": auto_created,
+                    "match_reason": match_reason,
+                    "imported_count": res["imported_count"],
+                    "duplicate_count": res["duplicate_count"],
+                    "cross_duplicate_count": res["cross_duplicate_count"],
+                })
+            except FileExistsError as exc:
+                results.append({
+                    "filename": original_name,
+                    "status": "duplicate_file",
+                    "account_id": account["id"] if account else None,
+                    "account_name": account["account_name"] if account else "-",
+                    "account_kind": (account.get("account_kind") if account else "bank_account") or "bank_account",
+                    "error": str(exc),
+                    "imported_count": 0,
+                    "duplicate_count": 0,
+                    "cross_duplicate_count": 0,
+                })
+            except Exception as exc:
+                results.append({
+                    "filename": original_name,
+                    "status": "error",
+                    "error": str(exc),
+                    "imported_count": 0,
+                    "duplicate_count": 0,
+                    "cross_duplicate_count": 0,
+                })
+
+    return {
+        "results": results,
+        "total_files": len(body.files),
         "total_imported": total_imported,
         "total_duplicates": total_duplicates,
         "total_cross_duplicates": total_cross_duplicates,

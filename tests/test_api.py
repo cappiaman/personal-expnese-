@@ -340,9 +340,10 @@ def test_credit_card_vnd_fx_recalculation_and_editing(client):
 
 
 def test_root_frontend_serving_and_cors_for_hostinger(client):
-    for path in ("/", "/styles.css", "/app.js", "/config.js", "/api/health"):
+    for path in ("/", "/styles.css", "/app.js", "/client_parser.js", "/config.js", "/api/health"):
         resp = client.get(path)
         assert resp.status_code == 200
+    assert client.get("/api/health").json()["runtime"] == "python"
 
     cors = client.options(
         "/api/auth/login",
@@ -353,3 +354,135 @@ def test_root_frontend_serving_and_cors_for_hostinger(client):
     )
     assert cors.status_code == 200
     assert cors.headers.get("access-control-allow-origin") == "*"
+
+
+def test_client_parsed_batch_and_excel_sync(client):
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "Hostinger Owner", "email": "owner@host.test", "password": "password123"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+    payload = {
+        "account_mode": "auto",
+        "auto_create_missing": True,
+        "files": [
+            {
+                "filename": "hdfc_regalia_4321.csv",
+                "file_type": "csv",
+                "file_hash": "hash_cc_1",
+                "signals": {
+                    "detected_kind": "credit_card",
+                    "detected_provider": "HDFC",
+                    "last4_candidates": ["4321"],
+                    "primary_last4": "4321",
+                    "suggested_name": "HDFC Credit Card ••••4321",
+                    "kind_reason": "Credit card indicators",
+                    "combined_meta": "hdfc regalia 4321 credit card",
+                },
+                "transactions": [
+                    {
+                        "txn_date": "2026-06-10",
+                        "raw_narration": "GRAB VIETNAM 500000 VND",
+                        "direction": "DEBIT",
+                        "amount": 1675.0,
+                        "original_currency": "VND",
+                        "original_amount": 500000.0,
+                        "exchange_rate": 0.00335,
+                        "reference_no": "UTR9988776655",
+                        "extracted_payee": "Grab Vietnam",
+                        "suggested_payment_mode": "Card",
+                    }
+                ],
+            },
+            {
+                "filename": "paytm_upi_export.xlsx",
+                "file_type": "xlsx",
+                "file_hash": "hash_paytm_1",
+                "signals": {
+                    "detected_kind": "paytm",
+                    "detected_provider": "Paytm",
+                    "last4_candidates": [],
+                    "primary_last4": None,
+                    "suggested_name": "Paytm Wallet & UPI",
+                    "kind_reason": "Paytm indicators",
+                    "combined_meta": "paytm upi export",
+                },
+                "transactions": [
+                    {
+                        "txn_date": "2026-06-10",
+                        "raw_narration": "UPI Paid Grab Vietnam Ref UTR9988776655",
+                        "direction": "DEBIT",
+                        "amount": 1675.0,
+                        "original_currency": "INR",
+                        "original_amount": 1675.0,
+                        "exchange_rate": 1.0,
+                        "reference_no": "UTR9988776655",
+                        "extracted_payee": "Grab Vietnam Paytm",
+                        "suggested_payment_mode": "UPI",
+                    },
+                    {
+                        "txn_date": "2026-06-11",
+                        "raw_narration": "Transfer to Brother for Office Petty Cash",
+                        "direction": "DEBIT",
+                        "amount": 5000.0,
+                        "original_currency": "INR",
+                        "original_amount": 5000.0,
+                        "exchange_rate": 1.0,
+                        "reference_no": "UTR1122334455",
+                        "extracted_payee": "Brother",
+                        "suggested_payment_mode": "UPI",
+                    },
+                ],
+            },
+        ],
+    }
+
+    res = client.post("/api/statements/import-parsed-batch", json=payload, headers=headers)
+    assert res.status_code == 201
+    data = res.json()
+    assert data["total_files"] == 2
+    assert data["total_imported"] == 2
+    assert data["total_cross_duplicates"] == 1
+
+    # Duplicate exact file blocked per-account cleanly in results
+    dup_res = client.post("/api/statements/import-parsed-batch", json=payload, headers=headers)
+    assert dup_res.status_code == 201
+    assert dup_res.json()["results"][0]["status"] == "duplicate_file"
+
+    # Re-upload parsed Excel rows
+    txns = client.get("/api/transactions", headers=headers).json()["transactions"]
+    petty = [t for t in txns if t["amount"] == 5000.0][0]
+    sync_up = client.post(
+        "/api/sync/import-parsed-excel",
+        json={
+            "auto_sync_google": False,
+            "rows": [
+                {
+                    "id": petty["id"],
+                    "classification": "brother_advance",
+                    "company_name": "Acme Corp",
+                    "project_name": "HQ Ops",
+                    "expense_type": "Travel & Conveyance",
+                    "description": "Brother Vietnam Imprest",
+                    "payment_mode": "UPI",
+                    "bill_available": 1,
+                    "bill_number": "INV-901",
+                    "tag_status": "tagged",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert sync_up.status_code == 200
+    assert sync_up.json()["updated_count"] == 1
+
+    updated_petty = client.get(f"/api/transactions/{petty['id']}", headers=headers)
+    if updated_petty.status_code == 200:
+        assert updated_petty.json()["classification"] == "brother_advance"
+    else:
+        after = [t for t in client.get("/api/transactions", headers=headers).json()["transactions"] if t["id"] == petty["id"]][0]
+        assert after["classification"] == "brother_advance"
+        assert after["company_name"] == "Acme Corp"
+        assert after["bill_number"] == "INV-901"

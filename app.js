@@ -1,6 +1,7 @@
 const state = {
   token: localStorage.getItem('af_token') || '',
   user: null,
+  backendRuntime: 'python',
   meta: { companies: [], projects: [], expense_types: [], currency_symbol: '₹', organization_name: 'AccountsFlow' },
   accounts: [],
   statements: [],
@@ -114,8 +115,26 @@ async function api(path, options = {}) {
 }
 
 /* ================= AUTH & INIT ================= */
+function isClientMode() {
+  const qs = new URLSearchParams(window.location.search);
+  return state.backendRuntime === 'php' || qs.get('client_mode') === '1';
+}
+
+async function detectBackendRuntime() {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/health`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.runtime) state.backendRuntime = data.runtime;
+    }
+  } catch {
+    // ignore health probe failures here; caller handles connectivity
+  }
+}
+
 async function init() {
   bindEvents();
+  await detectBackendRuntime();
   if (state.token) {
     try {
       const res = await api('/api/auth/me');
@@ -139,17 +158,24 @@ async function showAuthView() {
   if ($('api-base-url-input')) $('api-base-url-input').value = base;
 
   try {
+    await detectBackendRuntime();
     const boot = await api('/api/auth/bootstrap');
     $('first-admin-banner').classList.toggle('hidden', boot.has_users);
     $('approval-note-banner').classList.toggle('hidden', !boot.has_users);
+    if ($('api-server-box')) {
+      $('api-server-box').classList.toggle('hidden', !base);
+    }
     if ($('api-server-status')) {
-      $('api-server-status').textContent = base ? `Connected: ${base}` : 'Connected to local/same-origin backend';
+      $('api-server-status').textContent = base
+        ? `Connected: ${base}`
+        : `Connected (${state.backendRuntime === 'php' ? 'Hostinger PHP + SQLite' : 'Local Python Server'})`;
     }
   } catch {
+    if ($('api-server-box')) $('api-server-box').classList.remove('hidden');
     if ($('api-server-form-wrap')) $('api-server-form-wrap').classList.remove('hidden');
     if ($('api-server-notice')) $('api-server-notice').classList.remove('hidden');
     if ($('api-server-status')) {
-      $('api-server-status').textContent = 'Backend unreachable. Enter your Render / Railway / VPS URL above and click Connect.';
+      $('api-server-status').textContent = 'Backend API unreachable. Check your deployment or enter an external backend URL above.';
     }
   }
 }
@@ -1355,6 +1381,25 @@ async function downloadExport(endpoint, filename, statementId = null, bankAccoun
       : bankAccountId
       ? new URLSearchParams({ bank_account_id: String(bankAccountId) })
       : getDashboardFilterParams();
+
+    if (isClientMode() && window.AccountsFlowClient) {
+      const qs = params.toString();
+      const [txns, summary, accRes] = await Promise.all([
+        api(`/api/transactions?limit=5000${qs ? `&${qs}` : ''}`),
+        api(`/api/summary${qs ? `?${qs}` : ''}`),
+        api('/api/accounts'),
+      ]);
+      const orgName = (state.meta && state.meta.organization_name) || 'AccountsFlow';
+      if (endpoint.includes('export-excel')) {
+        window.AccountsFlowClient.exportCaExcelClient(txns.items || [], summary, accRes.items || state.accounts || [], orgName);
+        toast('Generated CA Excel report (.xlsx)', 'success');
+      } else {
+        window.AccountsFlowClient.exportCaPdfClient(txns.items || [], summary, orgName);
+        toast('Generated CA PDF report (.pdf)', 'success');
+      }
+      return;
+    }
+
     const qs = params.toString();
     const urlPath = qs ? `${endpoint}?${qs}` : endpoint;
     const resp = await fetch(`${getApiBaseUrl()}${urlPath}`, {
@@ -1606,10 +1651,19 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = 'Applying edits...';
     try {
-      const fd = new FormData();
-      fd.append('file', f);
-      fd.append('auto_sync_google', $('reupload-auto-google').checked ? 'true' : 'false');
-      const res = await api('/api/sync/import-excel', { method: 'POST', body: fd });
+      let res;
+      if (isClientMode() && window.AccountsFlowClient) {
+        const rows = await window.AccountsFlowClient.parseEditedExcelClient(f);
+        res = await api('/api/sync/import-parsed-excel', {
+          method: 'POST',
+          body: JSON.stringify({ rows, auto_sync_google: $('reupload-auto-google').checked }),
+        });
+      } else {
+        const fd = new FormData();
+        fd.append('file', f);
+        fd.append('auto_sync_google', $('reupload-auto-google').checked ? 'true' : 'false');
+        res = await api('/api/sync/import-excel', { method: 'POST', body: fd });
+      }
       let msg = `Updated ${res.updated_count} transactions from Excel (${res.unchanged_count} unchanged).`;
       if (res.google_sync_result) msg += ' Synced to Google Drive & Sheets!';
       if (res.google_sync_error) msg += ` (Google Sync note: ${res.google_sync_error})`;
@@ -1694,14 +1748,29 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = `Analyzing ${state.stagedUploadFiles.length} file(s)...`;
     try {
-      const fd = new FormData();
-      fd.append('account_mode', accountMode);
-      fd.append('auto_create_missing', $('upload-auto-create').checked ? 'true' : 'false');
-      for (const file of state.stagedUploadFiles) {
-        fd.append('files', file);
+      let res;
+      if (isClientMode() && window.AccountsFlowClient) {
+        const parsedFiles = [];
+        for (const file of state.stagedUploadFiles) {
+          parsedFiles.push(await window.AccountsFlowClient.parseStatementFileClient(file));
+        }
+        res = await api('/api/statements/import-parsed-batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            account_mode: accountMode,
+            auto_create_missing: $('upload-auto-create').checked,
+            files: parsedFiles,
+          }),
+        });
+      } else {
+        const fd = new FormData();
+        fd.append('account_mode', accountMode);
+        fd.append('auto_create_missing', $('upload-auto-create').checked ? 'true' : 'false');
+        for (const file of state.stagedUploadFiles) {
+          fd.append('files', file);
+        }
+        res = await api('/api/statements/upload-batch', { method: 'POST', body: fd });
       }
-
-      const res = await api('/api/statements/upload-batch', { method: 'POST', body: fd });
       const statsMsg = `Processed ${res.total_files} file(s): Imported ${res.total_imported} new transactions · Skipped ${res.total_duplicates} exact duplicates · Merged ${res.total_cross_duplicates} cross-source UTR matches.`;
       toast(statsMsg, res.total_imported > 0 ? 'success' : 'info');
 

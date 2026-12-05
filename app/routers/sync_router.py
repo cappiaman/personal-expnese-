@@ -1,15 +1,21 @@
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from pydantic import BaseModel
 
 from app.auth import require_admin, require_authorized_user
 from app.database import db_session, get_settings_dict, log_audit
-from app.google_sync import build_clean_excel_bytes, import_edited_excel, sync_to_google
+from app.google_sync import apply_parsed_excel_rows, build_clean_excel_bytes, import_edited_excel, sync_to_google
 from app.pdf_export import build_ca_pdf_bytes
 from app.summary import build_summary
 
 router = APIRouter(prefix="/api", tags=["summary-and-sync"])
+
+
+class ImportParsedExcelRequest(BaseModel):
+    rows: List[Dict[str, Any]] = []
+    auto_sync_google: bool = False
 
 
 @router.get("/summary")
@@ -87,6 +93,22 @@ def export_clean_pdf(
     )
 
 
+def _maybe_auto_sync_google(conn, auto_sync_google: bool):
+    if not auto_sync_google:
+        return None, None
+    settings = get_settings_dict(conn)
+    configured = bool(
+        settings.get("google_sync_mode") != "disabled"
+        and (settings.get("apps_script_url") or settings.get("service_account_json"))
+    )
+    if not configured:
+        return None, None
+    try:
+        return sync_to_google(conn, include_files=True), None
+    except Exception as exc:
+        return None, str(exc)
+
+
 @router.post("/sync/import-excel")
 async def reupload_edited_excel(
     file: UploadFile = File(...),
@@ -102,21 +124,21 @@ async def reupload_edited_excel(
             result = import_edited_excel(conn, raw_bytes, user)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not read Excel workbook: {exc}") from exc
+        google_sync_result, google_sync_error = _maybe_auto_sync_google(conn, auto_sync_google)
 
-        google_sync_result = None
-        google_sync_error = None
-        if auto_sync_google:
-            settings = get_settings_dict(conn)
-            configured = bool(
-                settings.get("google_sync_mode") != "disabled"
-                and (settings.get("apps_script_url") or settings.get("service_account_json"))
-            )
-            if configured:
-                try:
-                    google_sync_result = sync_to_google(conn, include_files=True)
-                except Exception as exc:
-                    google_sync_error = str(exc)
+    result["google_sync_result"] = google_sync_result
+    result["google_sync_error"] = google_sync_error
+    return result
 
+
+@router.post("/sync/import-parsed-excel")
+def reupload_parsed_excel(
+    body: ImportParsedExcelRequest,
+    user=Depends(require_authorized_user),
+):
+    with db_session() as conn:
+        result = apply_parsed_excel_rows(conn, body.rows, user)
+        google_sync_result, google_sync_error = _maybe_auto_sync_google(conn, body.auto_sync_google)
     result["google_sync_result"] = google_sync_result
     result["google_sync_error"] = google_sync_error
     return result

@@ -2,7 +2,11 @@ DirectoryIndex index.html
 
 <IfModule mod_rewrite.c>
   RewriteEngine On
+  RewriteCond %{HTTP:Authorization} ^(.*)
+  RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
   RewriteRule ^(app|data|uploads|tests|google_apps_script|\.git|\.venv)(/|$) - [F,L]
+  RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
 </IfModule>
 
 <FilesMatch "\.(db|sqlite|env|py|pyc|sh|yml|yaml|gs)$">

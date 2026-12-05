@@ -413,27 +413,12 @@ def _normalize_bucket_input(raw: Any) -> Optional[str]:
     return None
 
 
-def import_edited_excel(
+def apply_parsed_excel_rows(
     conn: sqlite3.Connection,
-    content: bytes,
+    rows: List[Dict[str, Any]],
     user: Dict[str, Any],
 ) -> Dict[str, Any]:
-    wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-    candidate_names = [
-        "Master Ledger (Editable)",
-        "Company Expenses",
-        "Brother Advances",
-        "Personal Transactions",
-        "Business Transactions",
-    ]
-    sheets_to_read = [wb[n] for n in candidate_names if n in wb.sheetnames]
-    if not sheets_to_read:
-        sheets_to_read = [wb.active]
-
-    # Prefer Master Ledger alone if present so we don't process duplicate rows across tabs
-    if "Master Ledger (Editable)" in wb.sheetnames:
-        sheets_to_read = [wb["Master Ledger (Editable)"]]
-
+    """Update transactions in bulk from structured Excel row objects."""
     now = utc_now_iso()
     updated_count = 0
     unchanged_count = 0
@@ -474,6 +459,166 @@ def import_edited_excel(
         created_projects.append(name)
         return cur.lastrowid, name
 
+    for item in rows:
+        raw_id = item.get("id")
+        if raw_id is None or str(raw_id).strip() == "":
+            continue
+        try:
+            txn_id = int(float(str(raw_id).strip()))
+        except ValueError:
+            skipped_count += 1
+            continue
+
+        existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
+        if not existing:
+            skipped_count += 1
+            continue
+
+        cls_raw = str(item.get("classification") or "").strip()
+        new_class = _normalize_bucket_input(cls_raw) or existing["classification"]
+        comp_raw = str(item.get("company_name") or "").strip()
+        proj_raw = str(item.get("project_name") or "").strip()
+
+        if new_class == "personal":
+            company_id, company_name = None, "Personal"
+            project_id, project_name = None, "Personal"
+        elif new_class == "transfer":
+            company_id, company_name = None, "Self / Contra"
+            project_id, project_name = None, "Internal Transfer"
+        else:
+            if comp_raw:
+                company_id, company_name = resolve_company(comp_raw)
+            else:
+                company_id, company_name = existing["company_id"], existing["company_name"]
+            if proj_raw:
+                project_id, project_name = resolve_project(proj_raw, company_id)
+            else:
+                project_id, project_name = existing["project_id"], existing["project_name"]
+
+        new_exp_type = str(item.get("expense_type") or "").strip() or existing["expense_type"]
+        new_desc = str(item.get("description") or "").strip() or existing["description"]
+        new_mode = str(item.get("payment_mode") or "").strip() or existing["payment_mode"]
+
+        bill_val = item.get("bill_available")
+        if isinstance(bill_val, bool):
+            new_bill = 1 if bill_val else 0
+        elif isinstance(bill_val, (int, float)):
+            new_bill = 1 if bill_val else 0
+        else:
+            bill_str = str(bill_val or "").strip().lower()
+            if bill_str in ("yes", "true", "1", "y", "available"):
+                new_bill = 1
+            elif bill_str in ("no", "false", "0", "n", "missing"):
+                new_bill = 0
+            else:
+                new_bill = existing["bill_available"]
+
+        if "bill_number" in item:
+            new_bill_no = (str(item.get("bill_number") or "")).strip() or None
+        else:
+            new_bill_no = existing["bill_number"]
+
+        status_raw = str(item.get("tag_status") or "").strip().lower()
+        if status_raw in ("tagged", "untagged", "skipped"):
+            new_status = status_raw
+        elif new_desc or company_name or new_class == "personal":
+            new_status = "tagged"
+        else:
+            new_status = existing["tag_status"]
+
+        changed = (
+            new_class != existing["classification"]
+            or company_id != existing["company_id"]
+            or company_name != existing["company_name"]
+            or project_id != existing["project_id"]
+            or project_name != existing["project_name"]
+            or new_exp_type != existing["expense_type"]
+            or new_desc != existing["description"]
+            or new_mode != existing["payment_mode"]
+            or new_bill != existing["bill_available"]
+            or new_bill_no != existing["bill_number"]
+            or new_status != existing["tag_status"]
+        )
+        if not changed:
+            unchanged_count += 1
+            continue
+
+        conn.execute(
+            """
+            UPDATE transactions
+            SET tag_status = ?,
+                classification = ?,
+                company_id = ?,
+                company_name = ?,
+                project_id = ?,
+                project_name = ?,
+                expense_type = ?,
+                description = ?,
+                payment_mode = ?,
+                bill_available = ?,
+                bill_number = ?,
+                tagged_by = ?,
+                tagged_at = ?,
+                synced_to_sheet = 0
+            WHERE id = ?
+            """,
+            (
+                new_status,
+                new_class,
+                company_id,
+                company_name,
+                project_id,
+                project_name,
+                new_exp_type,
+                new_desc,
+                new_mode,
+                new_bill,
+                new_bill_no,
+                user["id"],
+                now,
+                txn_id,
+            ),
+        )
+        updated_count += 1
+
+    log_audit(
+        conn,
+        user["id"],
+        user["email"],
+        "excel_reuploaded",
+        f"updated={updated_count}, unchanged={unchanged_count}, new_companies={created_companies}",
+    )
+    return {
+        "ok": True,
+        "updated_count": updated_count,
+        "unchanged_count": unchanged_count,
+        "skipped_count": skipped_count,
+        "created_companies": created_companies,
+        "created_projects": created_projects,
+    }
+
+
+def import_edited_excel(
+    conn: sqlite3.Connection,
+    content: bytes,
+    user: Dict[str, Any],
+) -> Dict[str, Any]:
+    wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+    candidate_names = [
+        "Master Ledger (Editable)",
+        "Company Expenses",
+        "Brother Advances",
+        "Personal Transactions",
+        "Business Transactions",
+    ]
+    sheets_to_read = [wb[n] for n in candidate_names if n in wb.sheetnames]
+    if not sheets_to_read:
+        sheets_to_read = [wb.active]
+
+    if "Master Ledger (Editable)" in wb.sheetnames:
+        sheets_to_read = [wb["Master Ledger (Editable)"]]
+
+    structured_rows: List[Dict[str, Any]] = []
     for ws in sheets_to_read:
         rows = list(ws.iter_rows(values_only=True))
         if len(rows) < 2:
@@ -486,9 +631,9 @@ def import_edited_excel(
             elif h in ("transaction bucket", "classification", "bucket", "category"):
                 col_idx["classification"] = idx
             elif h == "company":
-                col_idx["company"] = idx
+                col_idx["company_name"] = idx
             elif h == "project":
-                col_idx["project"] = idx
+                col_idx["project_name"] = idx
             elif h in ("expense type", "type"):
                 col_idx["expense_type"] = idx
             elif h in ("description / purpose", "description", "purpose"):
@@ -506,137 +651,14 @@ def import_edited_excel(
             continue
 
         for raw_row in rows[1:]:
-            raw_id = raw_row[col_idx["id"]] if col_idx["id"] < len(raw_row) else None
-            if raw_id is None or str(raw_id).strip() == "":
-                continue
-            try:
-                txn_id = int(float(str(raw_id).strip()))
-            except ValueError:
-                skipped_count += 1
-                continue
+            item: Dict[str, Any] = {}
+            for key, i in col_idx.items():
+                val = raw_row[i] if i < len(raw_row) else None
+                item[key] = "" if val is None else str(val).strip()
+            if item.get("id"):
+                structured_rows.append(item)
 
-            existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
-            if not existing:
-                skipped_count += 1
-                continue
-
-            def cell(key: str) -> str:
-                i = col_idx.get(key)
-                if i is None or i >= len(raw_row) or raw_row[i] is None:
-                    return ""
-                return str(raw_row[i]).strip()
-
-            new_class = _normalize_bucket_input(cell("classification")) or existing["classification"]
-            comp_raw = cell("company")
-            proj_raw = cell("project")
-
-            if new_class == "personal":
-                company_id, company_name = None, "Personal"
-                project_id, project_name = None, "Personal"
-            elif new_class == "transfer":
-                company_id, company_name = None, "Self / Contra"
-                project_id, project_name = None, "Internal Transfer"
-            else:
-                if comp_raw:
-                    company_id, company_name = resolve_company(comp_raw)
-                else:
-                    company_id, company_name = existing["company_id"], existing["company_name"]
-                if proj_raw:
-                    project_id, project_name = resolve_project(proj_raw, company_id)
-                else:
-                    project_id, project_name = existing["project_id"], existing["project_name"]
-
-            new_exp_type = cell("expense_type") or existing["expense_type"]
-            new_desc = cell("description") or existing["description"]
-            new_mode = cell("payment_mode") or existing["payment_mode"]
-            bill_str = cell("bill_available").lower()
-            if bill_str in ("yes", "true", "1", "y", "available"):
-                new_bill = 1
-            elif bill_str in ("no", "false", "0", "n", "missing"):
-                new_bill = 0
-            else:
-                new_bill = existing["bill_available"]
-            new_bill_no = cell("bill_number") if "bill_number" in col_idx else existing["bill_number"]
-            new_bill_no = (new_bill_no or "").strip() or None
-
-            status_raw = cell("tag_status").lower()
-            if status_raw in ("tagged", "untagged", "skipped"):
-                new_status = status_raw
-            elif new_desc or company_name or new_class == "personal":
-                new_status = "tagged"
-            else:
-                new_status = existing["tag_status"]
-
-            changed = (
-                new_class != existing["classification"]
-                or company_id != existing["company_id"]
-                or company_name != existing["company_name"]
-                or project_id != existing["project_id"]
-                or project_name != existing["project_name"]
-                or new_exp_type != existing["expense_type"]
-                or new_desc != existing["description"]
-                or new_mode != existing["payment_mode"]
-                or new_bill != existing["bill_available"]
-                or new_bill_no != existing["bill_number"]
-                or new_status != existing["tag_status"]
-            )
-            if not changed:
-                unchanged_count += 1
-                continue
-
-            conn.execute(
-                """
-                UPDATE transactions
-                SET tag_status = ?,
-                    classification = ?,
-                    company_id = ?,
-                    company_name = ?,
-                    project_id = ?,
-                    project_name = ?,
-                    expense_type = ?,
-                    description = ?,
-                    payment_mode = ?,
-                    bill_available = ?,
-                    bill_number = ?,
-                    tagged_by = ?,
-                    tagged_at = ?,
-                    synced_to_sheet = 0
-                WHERE id = ?
-                """,
-                (
-                    new_status,
-                    new_class,
-                    company_id,
-                    company_name,
-                    project_id,
-                    project_name,
-                    new_exp_type,
-                    new_desc,
-                    new_mode,
-                    new_bill,
-                    new_bill_no,
-                    user["id"],
-                    now,
-                    txn_id,
-                ),
-            )
-            updated_count += 1
-
-    log_audit(
-        conn,
-        user["id"],
-        user["email"],
-        "excel_reuploaded",
-        f"updated={updated_count}, unchanged={unchanged_count}, new_companies={created_companies}",
-    )
-    return {
-        "ok": True,
-        "updated_count": updated_count,
-        "unchanged_count": unchanged_count,
-        "skipped_count": skipped_count,
-        "created_companies": created_companies,
-        "created_projects": created_projects,
-    }
+    return apply_parsed_excel_rows(conn, structured_rows, user)
 
 
 def _build_sheet_payload(conn: sqlite3.Connection) -> Dict[str, Any]:

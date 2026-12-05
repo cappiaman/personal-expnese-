@@ -80,17 +80,17 @@
           <button class="btn btn-primary btn-block" type="submit">Create Account</button>
         </form>
 
-        <div id="api-server-box" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+        <div id="api-server-box" class="hidden" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
           <div class="label-row">
             <span class="muted small">Backend API Server</span>
             <button id="btn-toggle-api-box" class="link-btn" type="button">Configure URL</button>
           </div>
           <div id="api-server-form-wrap" class="stack-sm hidden" style="margin-top:8px">
             <div id="api-server-notice" class="info-banner hidden">
-              Frontend is live on Hostinger! Paste your Python FastAPI backend URL (Render / Railway / Hostinger VPS) below to connect.
+              If your PHP API (`/api/health`) is unreachable, ensure `.htaccess` and `api/` are deployed, or enter an external backend URL below.
             </div>
             <div class="inline-form" style="margin-bottom:0">
-              <input id="api-base-url-input" type="url" placeholder="https://your-backend.onrender.com" />
+              <input id="api-base-url-input" type="url" placeholder="https://your-backend.example.com" />
               <button id="btn-save-api-url" class="btn btn-secondary btn-sm" type="button">Connect</button>
             </div>
             <span id="api-server-status" class="muted tiny" style="text-transform:none"></span>
@@ -1120,6 +1120,11 @@
     </main>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.3/dist/jspdf.plugin.autotable.min.js"></script>
+  <script src="client_parser.js"></script>
   <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
