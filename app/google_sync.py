@@ -13,6 +13,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from app.database import (
+    DEFAULT_APPS_SCRIPT_URL,
     DEFAULT_DRIVE_FOLDER_ID,
     DEFAULT_SPREADSHEET_ID,
     export_backup_snapshot,
@@ -827,11 +828,8 @@ def sync_to_google(conn: sqlite3.Connection, include_files: bool = True) -> Dict
         raise ValueError("Google Sync is disabled in Admin Settings.")
 
     if mode == "apps_script":
-        script_url = settings.get("apps_script_url", "").strip()
-        if not script_url:
-            raise ValueError(
-                "Google Apps Script Web App URL is not configured. Add it in Admin -> Google Drive & Sheets Settings."
-            )
+        script_url = (settings.get("apps_script_url") or DEFAULT_APPS_SCRIPT_URL).strip()
+        settings["apps_script_url"] = script_url
         result = _sync_via_apps_script(conn, settings, include_files)
     elif mode == "service_account":
         if not folder_id:
@@ -862,9 +860,7 @@ def restore_from_google(conn: sqlite3.Connection) -> Dict[str, Any]:
     folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
 
     if mode == "apps_script":
-        script_url = settings.get("apps_script_url", "").strip()
-        if not script_url:
-            raise ValueError("Google Apps Script Web App URL is not configured.")
+        script_url = (settings.get("apps_script_url") or DEFAULT_APPS_SCRIPT_URL).strip()
         with httpx.Client(timeout=60.0, follow_redirects=True) as client:
             resp = client.post(
                 script_url,

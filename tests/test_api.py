@@ -487,10 +487,11 @@ def test_client_parsed_batch_and_excel_sync(client):
         assert after["company_name"] == "Acme Corp"
         assert after["bill_number"] == "INV-901"
 
-    # Pre-configured Google Drive Folder + Spreadsheet + Full JSON Backup/Restore
+    # Pre-configured Google Drive Folder + Spreadsheet + Web App URL + Full JSON Backup/Restore
     settings = client.get("/api/admin/settings", headers=headers).json()["settings"]
     assert settings["google_drive_folder_id"] == "1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI"
     assert settings["google_spreadsheet_id"] == "1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY"
+    assert settings["apps_script_url"] == "https://script.google.com/macros/s/AKfycbyVu6IzgcvKsympM9oCLgN-JL-SgaD-4jFjY9S2dGjgpOpYNkRx9KWFYKmIBaVH3htY/exec"
 
     bkp = client.get("/api/admin/backup-json", headers=headers)
     assert bkp.status_code == 200

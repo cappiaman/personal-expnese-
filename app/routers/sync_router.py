@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, Upl
 from pydantic import BaseModel
 
 from app.auth import require_admin, require_authorized_user
-from app.database import db_session, get_settings_dict, log_audit
+from app.database import DEFAULT_APPS_SCRIPT_URL, DEFAULT_DRIVE_FOLDER_ID, db_session, get_settings_dict, log_audit
 from app.google_sync import (
     apply_parsed_excel_rows,
     build_clean_excel_bytes,
@@ -169,14 +169,13 @@ def test_google_connection(admin=Depends(require_admin)):
 
     mode = settings.get("google_sync_mode", "apps_script")
     if mode == "apps_script":
-        url = settings.get("apps_script_url", "").strip()
-        if not url:
-            raise HTTPException(status_code=400, detail="Apps Script Web App URL is empty.")
+        url = (settings.get("apps_script_url") or DEFAULT_APPS_SCRIPT_URL).strip()
+        folder_id = (settings.get("google_drive_folder_id") or DEFAULT_DRIVE_FOLDER_ID).strip()
         try:
-            with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            with httpx.Client(timeout=25.0, follow_redirects=True) as client:
                 resp = client.post(
                     url,
-                    json={"action": "ping", "secret": settings.get("apps_script_secret", "")},
+                    json={"action": "ping", "secret": settings.get("apps_script_secret", ""), "folderId": folder_id},
                 )
             data = resp.json()
             if not data.get("ok"):

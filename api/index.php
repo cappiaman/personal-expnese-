@@ -11,6 +11,7 @@ ini_set('display_errors', '0');
 
 define('DEFAULT_DRIVE_FOLDER_ID', '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI');
 define('DEFAULT_SPREADSHEET_ID', '1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY');
+define('DEFAULT_APPS_SCRIPT_URL', 'https://script.google.com/macros/s/AKfycbyVu6IzgcvKsympM9oCLgN-JL-SgaD-4jFjY9S2dGjgpOpYNkRx9KWFYKmIBaVH3htY/exec');
 
 $BASE_DIR = dirname(__DIR__);
 $STORAGE_ROOT = $BASE_DIR;
@@ -337,7 +338,7 @@ function init_schema(PDO $pdo): void {
         'google_sync_mode' => 'apps_script',
         'google_drive_folder_id' => DEFAULT_DRIVE_FOLDER_ID,
         'google_spreadsheet_id' => DEFAULT_SPREADSHEET_ID,
-        'apps_script_url' => '',
+        'apps_script_url' => DEFAULT_APPS_SCRIPT_URL,
         'apps_script_secret' => '',
         'service_account_json' => '',
         'last_sync_at' => '',
@@ -349,6 +350,8 @@ function init_schema(PDO $pdo): void {
         ->execute([DEFAULT_DRIVE_FOLDER_ID]);
     $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'google_spreadsheet_id' AND (value IS NULL OR TRIM(value) = '')")
         ->execute([DEFAULT_SPREADSHEET_ID]);
+    $pdo->prepare("UPDATE app_settings SET value = ? WHERE key = 'apps_script_url' AND (value IS NULL OR TRIM(value) = '')")
+        ->execute([DEFAULT_APPS_SCRIPT_URL]);
 }
 
 function backup_table_names(): array {
@@ -1569,8 +1572,7 @@ try {
             }
             json_out(['ok' => true, 'message' => 'Service Account JSON is valid (' . $sa['client_email'] . '). Click Sync Now to verify Drive access on folder ' . $folder_id]);
         }
-        $url = trim((string)($s['apps_script_url'] ?? ''));
-        if ($url === '') json_err('Apps Script Web App URL is empty. Copy Code.gs -> Deploy Web App -> paste URL first.');
+        $url = trim((string)($s['apps_script_url'] ?? '')) ?: DEFAULT_APPS_SCRIPT_URL;
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
@@ -1582,15 +1584,17 @@ try {
                 'secret' => $s['apps_script_secret'] ?? '',
                 'folderId' => $folder_id,
             ]),
-            CURLOPT_TIMEOUT => 20,
+            CURLOPT_TIMEOUT => 25,
         ]);
         $resp = curl_exec($ch);
         $err = curl_error($ch);
+        $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
         if ($err) json_err("Connection failed: $err");
         $data = json_decode((string)$resp, true);
+        if (!is_array($data)) json_err("Unexpected response (HTTP $http_code) from Apps Script. Make sure deployment 'Who has access' = Anyone.");
         if (empty($data['ok'])) json_err($data['error'] ?? 'Ping failed');
-        json_out(['ok' => true, 'message' => $data['message'] ?? 'Connected!']);
+        json_out(['ok' => true, 'message' => $data['message'] ?? 'Connected!', 'folder_url' => $data['folderUrl'] ?? '']);
     }
 
     if ($method === 'POST' && $route === '/sync/restore-from-google') {
@@ -1598,8 +1602,7 @@ try {
         $s = [];
         foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
         $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
-        $url = trim((string)($s['apps_script_url'] ?? ''));
-        if ($url === '') json_err('Apps Script Web App URL is required to restore from Google Drive.');
+        $url = trim((string)($s['apps_script_url'] ?? '')) ?: DEFAULT_APPS_SCRIPT_URL;
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
@@ -1632,21 +1635,47 @@ try {
         $s = [];
         foreach ($pdo->query('SELECT key, value FROM app_settings')->fetchAll() as $r) $s[$r['key']] = $r['value'] ?? '';
         $folder_id = trim((string)($s['google_drive_folder_id'] ?? '')) ?: DEFAULT_DRIVE_FOLDER_ID;
-        $url = trim((string)($s['apps_script_url'] ?? ''));
-        if ($url === '') json_err('Apps Script Web App URL is not configured in Admin -> Google Drive & Sheets.');
+        $url = trim((string)($s['apps_script_url'] ?? '')) ?: DEFAULT_APPS_SCRIPT_URL;
 
         $sheets = $b['sheets'] ?? null;
+        $ledger = $pdo->query("SELECT t.*, b.account_name, b.bank_name, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by ORDER BY t.txn_date DESC, t.id DESC")->fetchAll();
         if (!$sheets) {
-            $ledger = $pdo->query("SELECT t.*, b.account_name, b.bank_name, s.filename AS statement_filename, u.name AS tagged_by_name FROM transactions t JOIN bank_accounts b ON b.id = t.bank_account_id JOIN statements s ON s.id = t.statement_id LEFT JOIN users u ON u.id = t.tagged_by ORDER BY t.txn_date DESC, t.id DESC")->fetchAll();
+            $summary = build_summary_data($pdo, [], null);
+            $ov = $summary['overview'] ?? [];
+            $now = utc_now();
+            $sum_rows = [
+                ['Accounting Bucket / Metric', 'Txn Count', 'Outflow (Debit)', 'Inflow (Credit)', 'CA Note'],
+                ['Last Synced (UTC)', '', $now, '', 'Auto-updated from AccountsFlow'],
+                ['Paid for Company Expense', (int)($ov['company_expense_count'] ?? 0), round((float)($ov['company_expense_debits'] ?? 0), 2), round((float)($ov['company_expense_credits'] ?? 0), 2), 'Direct company expenses'],
+                ['Gave Brother for Company Expense', (int)($ov['brother_advance_count'] ?? 0), round((float)($ov['brother_advance_debits'] ?? 0), 2), round((float)($ov['brother_advance_credits'] ?? 0), 2), 'Brother imprest / advance'],
+                ['Personal Expense', (int)($ov['personal_count'] ?? 0), round((float)($ov['personal_debits'] ?? 0), 2), round((float)($ov['personal_credits'] ?? 0), 2), 'Excluded from business P&L'],
+                ['Untagged Remaining', (int)($ov['untagged_count'] ?? 0), 0.0, 0.0, 'Pending tagging'],
+                ['Missing Business Bills', (int)($ov['business_bills_missing_count'] ?? 0), round((float)($ov['business_bills_missing_amount'] ?? 0), 2), 0.0, 'Business debits missing bills'],
+            ];
+
             $headers = ['Txn ID', 'Date', 'Account Name', 'Bank', 'Transaction Bucket', 'Company', 'Project', 'Expense Type', 'Description / Purpose', 'Payee / Party', 'Direction', 'Debit', 'Credit', 'Balance', 'Paid By', 'Bill Available', 'Bill Number', 'Bill Drive Link', 'Reference / UTR', 'UPI ID', 'Raw Bank Narration', 'Tag Status', 'Tagged By', 'Tagged At', 'Statement File', 'Orig Currency', 'Orig Amount'];
             $to_row = function ($r) {
                 $deb = $r['direction'] === 'DEBIT';
                 return [$r['id'], $r['txn_date'], $r['account_name'], $r['bank_name'], bucket_label($r['classification']), $r['company_name'] ?: '', $r['project_name'] ?: '', $r['expense_type'] ?: '', $r['description'] ?: '', $r['extracted_payee'] ?: '', $r['direction'], $deb ? round((float)$r['amount'], 2) : 0.0, !$deb ? round((float)$r['amount'], 2) : 0.0, $r['closing_balance'] ?? '', $r['payment_mode'] ?: '', $r['bill_available'] ? 'Yes' : 'No', $r['bill_number'] ?: '', $r['bill_drive_url'] ?: '', $r['reference_no'] ?: '', $r['upi_id'] ?: '', $r['raw_narration'], ucfirst((string)$r['tag_status']), $r['tagged_by_name'] ?: '', $r['tagged_at'] ?: '', $r['statement_filename'] ?: '', $r['original_currency'] ?: 'INR', $r['original_amount'] ?? $r['amount']];
             };
             $master = array_map($to_row, $ledger);
-            $sheets = ['Master Ledger (Editable)' => array_merge([$headers], $master)];
+            $co_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return in_array($x['classification'], ['company_expense', 'business'], true); })));
+            $bro_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'brother_advance'; })));
+            $per_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'personal'; })));
+            $cc_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return $x['classification'] === 'transfer'; })));
+            $miss_rows = array_values(array_map($to_row, array_filter($ledger, function ($x) { return in_array($x['classification'], ['company_expense', 'brother_advance', 'business'], true) && $x['direction'] === 'DEBIT' && empty($x['bill_available']) && $x['tag_status'] === 'tagged'; })));
+
+            $sheets = [
+                'CA Summary' => $sum_rows,
+                'Master Ledger (Editable)' => array_merge([$headers], $master),
+                'Company Expenses' => array_merge([$headers], $co_rows),
+                'Brother Advances' => array_merge([$headers], $bro_rows),
+                'Personal Transactions' => array_merge([$headers], $per_rows),
+                'CC Bills & Transfers' => array_merge([$headers], $cc_rows),
+                'Missing Bills Schedule' => array_merge([$headers], $miss_rows),
+            ];
             foreach ($pdo->query('SELECT id, account_name, account_kind FROM bank_accounts ORDER BY id ASC')->fetchAll() as $acc) {
-                $prefix = $acc['account_kind'] === 'credit_card' ? 'Card - ' : ($acc['account_kind'] === 'paytm' ? 'Paytm - ' : 'Bank - ');
+                $prefix = $acc['account_kind'] === 'credit_card' ? 'Card - ' : ($acc['account_kind'] === 'paytm' ? 'Paytm - ' : ($acc['account_kind'] === 'cred' ? 'CRED - ' : 'Bank - '));
                 $tab = substr(preg_replace('/[\[\]\*\?:\/\\\\]/', '-', $prefix . $acc['account_name']), 0, 31);
                 $rows = array_values(array_map($to_row, array_filter($ledger, function ($x) use ($acc) { return (int)$x['bank_account_id'] === (int)$acc['id']; })));
                 $sheets[$tab] = array_merge([$headers], $rows);
@@ -1660,18 +1689,28 @@ try {
         };
 
         $stmt_files = [];
+        $file_bytes = 0;
+        $max_batch_bytes = 4 * 1024 * 1024;
         foreach ($pdo->query("SELECT s.id, s.filename, s.stored_path, b.account_name FROM statements s JOIN bank_accounts b ON b.id = s.bank_account_id WHERE (s.drive_file_url IS NULL OR s.drive_file_url = '')")->fetchAll() as $r) {
             $path = $resolve_upload($r['stored_path'], $STATEMENTS_DIR);
-            if ($path && filesize($path) <= 6 * 1024 * 1024) {
-                $stmt_files[] = ['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+            if ($path) {
+                $sz = filesize($path);
+                if ($sz > 0 && $sz <= 3 * 1024 * 1024 && ($file_bytes + $sz) <= $max_batch_bytes && count($stmt_files) < 5) {
+                    $file_bytes += $sz;
+                    $stmt_files[] = ['statement_id' => (int)$r['id'], 'filename' => $r['filename'], 'subfolder' => 'Bank Statements/' . $r['account_name'], 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+                }
             }
         }
         $bill_files = [];
         foreach ($pdo->query("SELECT t.id, t.bill_file_path, t.classification, COALESCE(t.company_name, 'Personal') AS company_name, t.txn_date FROM transactions t WHERE t.bill_file_path IS NOT NULL AND t.bill_file_path != '' AND (t.bill_drive_url IS NULL OR t.bill_drive_url = '')")->fetchAll() as $r) {
             $path = $resolve_upload($r['bill_file_path'], $BILLS_DIR);
-            if ($path && filesize($path) <= 6 * 1024 * 1024) {
-                $folder = $r['classification'] === 'brother_advance' ? 'Brother Advances' : $r['company_name'];
-                $bill_files[] = ['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($path), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+            if ($path) {
+                $sz = filesize($path);
+                if ($sz > 0 && $sz <= 3 * 1024 * 1024 && ($file_bytes + $sz) <= $max_batch_bytes && count($bill_files) < 8) {
+                    $file_bytes += $sz;
+                    $folder = $r['classification'] === 'brother_advance' ? 'Brother Advances' : $r['company_name'];
+                    $bill_files[] = ['txn_id' => (int)$r['id'], 'filename' => "txn_{$r['id']}_{$r['txn_date']}_" . basename($path), 'subfolder' => "Bills/$folder", 'content_base64' => base64_encode((string)file_get_contents($path)), 'mime_type' => 'application/octet-stream'];
+                }
             }
         }
 
@@ -1693,13 +1732,15 @@ try {
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_TIMEOUT => 60,
+            CURLOPT_TIMEOUT => 90,
         ]);
         $resp = curl_exec($ch);
         $err = curl_error($ch);
+        $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
         if ($err) json_err("Apps Script sync failed: $err");
         $data = json_decode((string)$resp, true);
+        if (!is_array($data)) json_err("Unexpected response (HTTP $http_code) from Google Apps Script.");
         if (empty($data['ok'])) json_err($data['error'] ?? 'Apps Script sync error');
 
         $now = utc_now();
@@ -1715,9 +1756,10 @@ try {
         }
         $pdo->prepare('UPDATE transactions SET synced_to_sheet = 1, synced_at = ?')->execute([$now]);
         $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_at', ?)")->execute([$now]);
+        $pdo->prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_sync_status', ?)")->execute(['Synced ' . count($ledger) . ' txns']);
         json_out([
             'ok' => true,
-            'message' => 'Synced all transactions, bills, per-card sheets & full backup to Google Drive & Sheets!',
+            'message' => 'Synced ' . count($ledger) . ' transactions, all CA tabs & cloud backup to Google Drive & Sheets!',
             'spreadsheet_id' => $ret_sheet_id,
             'spreadsheet_url' => $data['spreadsheetUrl'] ?? '',
             'folder_url' => $data['folderUrl'] ?? '',

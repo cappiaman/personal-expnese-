@@ -1953,12 +1953,13 @@ async function loadAdminSettings() {
   const s = setRes.settings || {};
   const folderId = s.google_drive_folder_id || '1jMuTAE25-zPk0D2SN02jG3svLHfdS9mI';
   const sheetId = (s.google_spreadsheet_id || '1ADh2nzdS4z8w6gUpxfKloh7P-7qulSO_cFjBiJVmlyY').trim();
+  const scriptUrl = (s.apps_script_url || 'https://script.google.com/macros/s/AKfycbyVu6IzgcvKsympM9oCLgN-JL-SgaD-4jFjY9S2dGjgpOpYNkRx9KWFYKmIBaVH3htY/exec').trim();
   $('set-org-name').value = s.organization_name || 'AccountsFlow';
   $('set-currency').value = s.currency_symbol || '₹';
   $('set-sync-mode').value = s.google_sync_mode || 'apps_script';
   $('set-folder-id').value = folderId;
   $('set-sheet-id').value = sheetId;
-  $('set-script-url').value = s.apps_script_url || '';
+  $('set-script-url').value = scriptUrl;
   $('set-script-secret').value = s.apps_script_secret || '';
   $('set-sa-json').value = s.service_account_json || '';
   toggleSyncModeFields();
