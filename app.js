@@ -284,10 +284,44 @@ function populateSelectors() {
   $('new-project-company').innerHTML = `<option value="">Shared (All Companies)</option>${coOptions}`;
   $('tag-company').innerHTML = `<option value="">Select company...</option>${coOptions}`;
 
-  const expOptions = state.meta.expense_types
-    .map((e) => `<option value="${escapeHtml(e.name)}">${escapeHtml(e.name)} (${escapeHtml(e.kind)})</option>`)
+  populateExpenseTypeSelect(state.currentClassification || 'company_expense', $('tag-expense-type') ? $('tag-expense-type').value : '');
+}
+
+function getAllowedExpenseKinds(classification, direction = 'DEBIT') {
+  const norm = classification === 'business' ? 'company_expense' : (classification || 'company_expense');
+  if (norm === 'personal') return ['personal'];
+  if (norm === 'transfer') return ['transfer', 'income'];
+  return direction === 'CREDIT' ? ['income', 'expense'] : ['expense'];
+}
+
+function populateExpenseTypeSelect(classification, selectedVal = '', direction = 'DEBIT') {
+  const sel = $('tag-expense-type');
+  if (!sel) return;
+  const allowed = getAllowedExpenseKinds(classification, direction);
+  const filtered = (state.meta.expense_types || []).filter((e) => allowed.includes(e.kind));
+  const opts = filtered
+    .map((e) => `<option value="${escapeHtml(e.name)}">${escapeHtml(e.name)}</option>`)
     .join('');
-  $('tag-expense-type').innerHTML = `<option value="">Select type...</option>${expOptions}`;
+  const placeholder =
+    classification === 'personal'
+      ? 'Select personal expense type...'
+      : classification === 'transfer'
+      ? 'Select transfer / receipt type...'
+      : 'Select business expense type...';
+  sel.innerHTML = `<option value="">${placeholder}</option>${opts}`;
+
+  const exists = filtered.some((e) => e.name === selectedVal);
+  if (selectedVal && exists) {
+    sel.value = selectedVal;
+  } else if (selectedVal && !exists && selectedVal === sel.dataset.savedExact) {
+    sel.innerHTML += `<option value="${escapeHtml(selectedVal)}">${escapeHtml(selectedVal)}</option>`;
+    sel.value = selectedVal;
+  } else if (classification === 'personal') {
+    const defPersonal = filtered.find((e) => e.name.toLowerCase().includes('personal')) || filtered[0];
+    sel.value = defPersonal ? defPersonal.name : '';
+  } else {
+    sel.value = '';
+  }
 }
 
 function populateProjectSelect(companyId, selectedProjectId = '') {
@@ -1423,14 +1457,15 @@ function populateEditorFormForTxn(txn, bulkIds = null, bulkLabel = '') {
   if (txn.tag_status !== 'tagged' && txn.classification !== 'transfer') {
     initClass = txn.account_scope === 'personal' ? 'personal' : 'company_expense';
   }
-  setClassification(initClass);
+  $('tag-expense-type').dataset.savedExact = txn.expense_type || '';
+  setClassification(initClass, txn.direction || 'DEBIT');
 
   const defaultCompanyId =
     txn.company_id || txn.default_company_id || (state.meta.companies[0] && state.meta.companies[0].id) || '';
   $('tag-company').value = defaultCompanyId ? String(defaultCompanyId) : '';
   populateProjectSelect($('tag-company').value, txn.project_id || '');
 
-  $('tag-expense-type').value = txn.expense_type || (initClass === 'personal' ? 'Personal Expense' : '');
+  populateExpenseTypeSelect(initClass, txn.expense_type || '', txn.direction || 'DEBIT');
   $('tag-description').value = txn.description || (txn.extracted_payee ? `Payment to ${txn.extracted_payee}` : '');
 
   const mode = txn.payment_mode || txn.suggested_payment_mode || 'UPI';
@@ -1691,7 +1726,7 @@ function renderTaggerCurrent() {
   populateEditorFormForTxn(txn, null, '');
 }
 
-function setClassification(val) {
+function setClassification(val, directionOverride = null) {
   const norm = val === 'business' ? 'company_expense' : val;
   state.currentClassification = norm;
   document.querySelectorAll('#pill-classification .seg-pill').forEach((b) => {
@@ -1699,9 +1734,9 @@ function setClassification(val) {
   });
   const needsCompany = norm === 'company_expense' || norm === 'brother_advance';
   $('company-project-row').classList.toggle('hidden', !needsCompany);
-  if (norm === 'personal' && !$('tag-expense-type').value) {
-    $('tag-expense-type').value = 'Personal Expense';
-  }
+  const currentTxn = state.queue && state.queue[state.queueIndex];
+  const dir = directionOverride || (currentTxn && currentTxn.direction) || 'DEBIT';
+  populateExpenseTypeSelect(norm, $('tag-expense-type') ? $('tag-expense-type').value : '', dir);
 }
 
 function setPaymentMode(val) {
@@ -1849,6 +1884,33 @@ window.adminUpdateUser = async function (userId, payload) {
   }
 };
 
+function renderAdminExpenseTypes() {
+  const showAll = Boolean(state.adminShowAllExpenseTypes);
+  const selectedKind = $('new-expense-kind') ? $('new-expense-kind').value : 'expense';
+  const kindLabels = {
+    expense: 'Business Expense',
+    income: 'Income / Receipt',
+    personal: 'Personal',
+    transfer: 'Transfer',
+  };
+  const items = (state.meta.expense_types || []).filter((e) => showAll || e.kind === selectedKind);
+  if ($('admin-expense-kind-hint')) {
+    $('admin-expense-kind-hint').textContent = showAll
+      ? `Showing all ${items.length} categories`
+      : `Showing ${kindLabels[selectedKind] || selectedKind} only (${items.length})`;
+  }
+  if ($('btn-admin-expense-show-all')) {
+    $('btn-admin-expense-show-all').textContent = showAll ? `Filter: ${kindLabels[selectedKind] || selectedKind}` : 'Show All';
+  }
+  $('admin-expense-types-list').innerHTML = items.length
+    ? items
+        .map(
+          (e) => `<span class="master-chip">${escapeHtml(e.name)}${showAll ? ` <span class="muted tiny">(${escapeHtml(e.kind)})</span>` : ''} <button onclick="deleteMaster('expense-types', ${e.id})" title="Remove">✕</button></span>`
+        )
+        .join('')
+    : `<p class="muted small">No ${escapeHtml(kindLabels[selectedKind] || selectedKind)} types added yet.</p>`;
+}
+
 async function loadAdminMasters() {
   const meta = await api('/api/meta/options');
   state.meta = meta;
@@ -1864,11 +1926,7 @@ async function loadAdminMasters() {
       (p) => `<span class="master-chip">${escapeHtml(p.name)}${p.company_name ? ` (${escapeHtml(p.company_name)})` : ''} <button onclick="deleteMaster('projects', ${p.id})" title="Remove">✕</button></span>`
     )
     .join('');
-  $('admin-expense-types-list').innerHTML = meta.expense_types
-    .map(
-      (e) => `<span class="master-chip">${escapeHtml(e.name)} <button onclick="deleteMaster('expense-types', ${e.id})" title="Remove">✕</button></span>`
-    )
-    .join('');
+  renderAdminExpenseTypes();
 }
 
 window.deleteMaster = async function (kind, id) {
@@ -2679,13 +2737,26 @@ function bindEvents() {
     toast('Project added', 'success');
   });
 
+  if ($('new-expense-kind')) {
+    $('new-expense-kind').addEventListener('change', () => {
+      state.adminShowAllExpenseTypes = false;
+      renderAdminExpenseTypes();
+    });
+  }
+  if ($('btn-admin-expense-show-all')) {
+    $('btn-admin-expense-show-all').addEventListener('click', () => {
+      state.adminShowAllExpenseTypes = !state.adminShowAllExpenseTypes;
+      renderAdminExpenseTypes();
+    });
+  }
+
   $('add-expense-type-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     await api('/api/admin/expense-types', {
       method: 'POST',
       body: JSON.stringify({ name: $('new-expense-name').value, kind: $('new-expense-kind').value }),
     });
-    $('add-expense-type-form').reset();
+    $('new-expense-name').value = '';
     await loadAdminMasters();
     toast('Expense type added', 'success');
   });
