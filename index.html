@@ -708,14 +708,20 @@
               <button id="btn-close-tag-editor" class="btn btn-ghost btn-xs hidden" type="button">✕ Close Editor &amp; Keep Browsing List</button>
             </div>
 
-            <div id="tag-similar-banner" class="vendor-banner hidden" style="margin-bottom:6px">
-              <div>
-                <strong id="tag-similar-title">Similar transactions found</strong>
-                <div id="tag-similar-sub" class="muted tiny"></div>
+            <div id="tag-similar-banner" class="vendor-banner hidden" style="margin-bottom:8px;flex-direction:column;align-items:stretch">
+              <div class="spread" style="flex-wrap:wrap;gap:8px">
+                <div>
+                  <strong id="tag-similar-title">Similar transactions found</strong>
+                  <div id="tag-similar-sub" class="muted tiny"></div>
+                </div>
+                <div class="row-gap-sm" style="flex-wrap:wrap;align-items:center">
+                  <input id="tag-similar-search-input" type="search" style="width:190px;padding:5px 9px;font-size:12px" placeholder="Filter vendor keyword..." />
+                  <button id="btn-similar-select-untagged" class="btn btn-secondary btn-xs" type="button">Untagged Only</button>
+                  <button id="btn-similar-select-all" class="btn btn-secondary btn-xs" type="button">Select All</button>
+                  <button id="btn-tag-filter-similar" class="btn btn-ghost btn-xs" type="button">Show in List ↓</button>
+                </div>
               </div>
-              <div class="row-gap-sm">
-                <button id="btn-tag-filter-similar" class="btn btn-secondary btn-xs" type="button">Show All Matching in List</button>
-              </div>
+              <div id="tag-similar-rows-wrap" class="table-scroll" style="max-height:240px;overflow-y:auto;background:#fff;border:1px solid #dbeafe;border-radius:8px;margin-top:8px"></div>
             </div>
             <div class="extracted-box">
               <div class="extracted-top">

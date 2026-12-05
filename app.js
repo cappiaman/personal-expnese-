@@ -1012,14 +1012,15 @@ window.reassignStatement = async function (statementId, newAccountId) {
 function extractVendorKey(txn) {
   let raw = (txn && (txn.extracted_payee || txn.raw_narration)) || '';
   raw = String(raw)
-    .replace(/\b(UPI|IMPS|NEFT|RTGS|POS|ATM|DR|CR|TO|FROM|BY|PAID|PAYTM|CRED)\b/gi, ' ')
+    .replace(/\b(money\s+sent\s+to|sent\s+to|paid\s+to|transfer\s+to|received\s+from|payment\s+(?:to|from)|paid\s+via)\b/gi, ' ')
+    .replace(/\b(UPI|IMPS|NEFT|RTGS|POS|ATM|DR|CR|TO|FROM|BY|PAID|PAYTM|CRED|SO|S\/O|DO|D\/O|WO|W\/O)\b/gi, ' ')
     .replace(/[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+/g, ' ')
     .replace(/\b\d{5,}\b/g, ' ')
     .replace(/[/|_*-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const words = raw.split(' ').filter((w) => w.length >= 2 && !/^\d+$/.test(w));
-  return (words.slice(0, 3).join(' ') || txn.extracted_payee || 'Transaction').trim();
+  return (words.slice(0, 2).join(' ') || words[0] || txn.extracted_payee || 'Transaction').trim();
 }
 
 function normalizeVendorToken(text) {
@@ -1443,26 +1444,14 @@ function populateEditorFormForTxn(txn, bulkIds = null, bulkLabel = '') {
   $('tag-save-rule').checked = isBulk;
   $('tag-rule-pattern').value = vendorKey;
 
-  // Find similar payments across loaded transactions for 1-click "Apply Same Tag to All Similar"
-  const pool = state.taggerAllTxns.length ? state.taggerAllTxns : state.queue;
-  const similar = vendorKey && vendorKey.length >= 3 ? findMatchingTransactions(vendorKey, pool) : [];
-  state.taggerCurrentSimilarIds = similar.map((s) => s.id);
-  state.taggerCurrentVendorTerm = vendorKey;
-
-  const simBanner = $('tag-similar-banner');
-  const simBtn = $('btn-tag-apply-similar');
-  if (!isBulk && similar.length > 1) {
-    const simUntagged = similar.filter((s) => s.tag_status !== 'tagged').length;
-    const simSum = similar.filter((s) => s.direction === 'DEBIT').reduce((s, x) => s + Number(x.amount || 0), 0);
-    simBanner.classList.remove('hidden');
-    $('tag-similar-title').textContent = `Paid "${vendorKey}" ${similar.length} times (${simUntagged} untagged · Total ${fmtMoney(simSum)})`;
-    $('tag-similar-sub').textContent = 'Save time: apply this tag & description to all matching transactions in 1 click.';
-    simBtn.classList.remove('hidden');
-    simBtn.textContent = `Save & Apply to All ${similar.length} Similar ('${vendorKey}')`;
-  } else {
-    simBanner.classList.add('hidden');
-    simBtn.classList.add('hidden');
-  }
+  // Render live table of all matching transactions right below the Similar/Bulk banner
+  updateSimilarPreviewSection(
+    isBulk
+      ? state.taggerAllTxns.filter((t) => bulkIds.includes(t.id))
+      : null,
+    vendorKey,
+    isBulk
+  );
 
   $('btn-tag-prev').classList.toggle('hidden', inList || isBulk);
   $('btn-tag-skip').classList.toggle('hidden', isBulk);
@@ -1474,6 +1463,126 @@ function populateEditorFormForTxn(txn, bulkIds = null, bulkLabel = '') {
     ? 'Save Transaction'
     : 'Save & Next →';
 }
+
+function renderSimilarRowsTable(rows, vendorKey, isBulkMode) {
+  const simBanner = $('tag-similar-banner');
+  const simRowsWrap = $('tag-similar-rows-wrap');
+  const simBtn = $('btn-tag-apply-similar');
+  if (!simBanner || !simRowsWrap) return;
+
+  if (!rows || (!isBulkMode && rows.length <= 1)) {
+    simBanner.classList.add('hidden');
+    if (simBtn) simBtn.classList.add('hidden');
+    state.taggerCurrentSimilarIds = [];
+    return;
+  }
+
+  simBanner.classList.remove('hidden');
+  if ($('tag-similar-search-input') && document.activeElement !== $('tag-similar-search-input')) {
+    $('tag-similar-search-input').value = vendorKey || '';
+  }
+
+  // Keep valid checked IDs or default check all matching rows
+  const rowIds = rows.map((r) => r.id);
+  const existingSet = new Set(state.taggerCurrentSimilarIds || []);
+  const hasOverlap = rowIds.some((id) => existingSet.has(id));
+  if (!hasOverlap && !window._similarManualEmpty) {
+    state.taggerCurrentSimilarIds = rowIds.slice();
+  } else {
+    state.taggerCurrentSimilarIds = rowIds.filter((id) => existingSet.has(id));
+  }
+  const checkedSet = new Set(state.taggerCurrentSimilarIds);
+
+  const untaggedCount = rows.filter((s) => s.tag_status !== 'tagged').length;
+  const totalDebit = rows.filter((s) => s.direction === 'DEBIT').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const totalCredit = rows.filter((s) => s.direction !== 'DEBIT').reduce((s, x) => s + Number(x.amount || 0), 0);
+
+  $('tag-similar-title').textContent =
+    `Paid "${vendorKey || 'Vendor'}" ${rows.length} time(s) (${untaggedCount} untagged · Outflow ${fmtMoney(totalDebit)}` +
+    (totalCredit > 0 ? ` · Inflow ${fmtMoney(totalCredit)}` : '') +
+    ')';
+  $('tag-similar-sub').textContent = `${checkedSet.size} of ${rows.length} checked to merge/tag together — uncheck any row below to skip it:`;
+
+  window._similarPreviewPool = rows;
+  simRowsWrap.innerHTML = `<table class="mini-similar-table" style="font-size:12px">
+    <thead>
+      <tr>
+        <th style="width:28px"><input id="similar-master-cb" type="checkbox" ${checkedSet.size === rows.length ? 'checked' : ''} title="Toggle all similar" /></th>
+        <th>Date</th>
+        <th>Source</th>
+        <th>Payee / Raw Narration</th>
+        <th>Current Tag</th>
+        <th class="num">Amount</th>
+        <th>Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows
+        .map((r) => {
+          const isDeb = r.direction === 'DEBIT';
+          const chk = checkedSet.has(r.id);
+          const stCls = r.tag_status === 'tagged' ? 'badge-green' : 'badge-amber';
+          return `<tr class="${chk ? 'selected-row' : ''}">
+            <td><input type="checkbox" ${chk ? 'checked' : ''} onchange="toggleSimilarPreviewRow(${r.id}, this.checked)" /></td>
+            <td class="mono small">${escapeHtml(r.txn_date)}</td>
+            <td class="small">${escapeHtml(r.account_name || '')}</td>
+            <td>
+              <strong>${escapeHtml(r.extracted_payee || 'Transaction')}</strong>
+              <div class="muted tiny">${escapeHtml((r.raw_narration || '').slice(0, 68))}</div>
+            </td>
+            <td class="small">${r.tag_status === 'tagged' ? `${escapeHtml(BUCKET_LABELS[r.classification] || r.classification)} · ${escapeHtml(r.description || '')}` : '<span class="muted">Untagged</span>'}</td>
+            <td class="num ${isDeb ? 'text-red' : 'text-green'}"><strong>${isDeb ? '-' : '+'}${fmtMoney(r.amount)}</strong></td>
+            <td><span class="badge ${stCls}">${escapeHtml(r.tag_status)}</span></td>
+          </tr>`;
+        })
+        .join('')}
+    </tbody>
+  </table>`;
+
+  const masterCb = $('similar-master-cb');
+  if (masterCb) {
+    masterCb.addEventListener('change', (e) => {
+      window._similarManualEmpty = !e.target.checked;
+      state.taggerCurrentSimilarIds = e.target.checked ? rows.map((r) => r.id) : [];
+      if (isBulkMode) state.taggerBulkTargetIds = state.taggerCurrentSimilarIds.slice();
+      renderSimilarRowsTable(rows, vendorKey, isBulkMode);
+    });
+  }
+
+  if (simBtn) {
+    if (isBulkMode) {
+      simBtn.classList.add('hidden');
+      $('btn-tag-save').textContent = `Apply Tag to ${checkedSet.size} Checked Transaction(s)`;
+    } else {
+      simBtn.classList.toggle('hidden', checkedSet.size === 0);
+      simBtn.textContent = `Save & Apply to ${checkedSet.size} Checked Similar ('${vendorKey}')`;
+    }
+  }
+}
+
+function updateSimilarPreviewSection(explicitRows, vendorKey, isBulkMode) {
+  window._similarManualEmpty = false;
+  window._similarIsBulkMode = isBulkMode;
+  state.taggerCurrentVendorTerm = vendorKey || '';
+  const pool = state.taggerAllTxns.length ? state.taggerAllTxns : state.queue;
+  const rows = explicitRows || (vendorKey && vendorKey.length >= 2 ? findMatchingTransactions(vendorKey, pool) : []);
+  state.taggerCurrentSimilarIds = rows.map((s) => s.id);
+  renderSimilarRowsTable(rows, vendorKey, isBulkMode);
+}
+
+window.toggleSimilarPreviewRow = function (txnId, isChecked) {
+  if (isChecked) {
+    window._similarManualEmpty = false;
+    if (!state.taggerCurrentSimilarIds.includes(txnId)) state.taggerCurrentSimilarIds.push(txnId);
+  } else {
+    state.taggerCurrentSimilarIds = state.taggerCurrentSimilarIds.filter((id) => id !== txnId);
+    if (!state.taggerCurrentSimilarIds.length) window._similarManualEmpty = true;
+  }
+  if (window._similarIsBulkMode) {
+    state.taggerBulkTargetIds = state.taggerCurrentSimilarIds.slice();
+  }
+  renderSimilarRowsTable(window._similarPreviewPool || [], state.taggerCurrentVendorTerm, window._similarIsBulkMode);
+};
 
 window.openTxnFromList = function (txnId) {
   const txn = (state.taggerAllTxns || []).find((t) => t.id === txnId) || (window._txnCache && window._txnCache[txnId]);
@@ -2412,6 +2521,36 @@ function bindEvents() {
     $('btn-tag-clear-selection').addEventListener('click', () => {
       state.taggerSelectedIds = [];
       renderTaggerListView();
+    });
+  }
+  if ($('tag-similar-search-input')) {
+    $('tag-similar-search-input').addEventListener('input', (e) => {
+      const term = e.target.value.trim();
+      const pool = state.taggerAllTxns.length ? state.taggerAllTxns : state.queue;
+      const matches = term.length >= 2 ? findMatchingTransactions(term, pool) : [];
+      window._similarManualEmpty = false;
+      state.taggerCurrentVendorTerm = term;
+      state.taggerCurrentSimilarIds = matches.map((m) => m.id);
+      if (window._similarIsBulkMode) state.taggerBulkTargetIds = state.taggerCurrentSimilarIds.slice();
+      renderSimilarRowsTable(matches, term, window._similarIsBulkMode);
+    });
+  }
+  if ($('btn-similar-select-untagged')) {
+    $('btn-similar-select-untagged').addEventListener('click', () => {
+      const pool = window._similarPreviewPool || [];
+      state.taggerCurrentSimilarIds = pool.filter((r) => r.tag_status !== 'tagged').map((r) => r.id);
+      window._similarManualEmpty = state.taggerCurrentSimilarIds.length === 0;
+      if (window._similarIsBulkMode) state.taggerBulkTargetIds = state.taggerCurrentSimilarIds.slice();
+      renderSimilarRowsTable(pool, state.taggerCurrentVendorTerm, window._similarIsBulkMode);
+    });
+  }
+  if ($('btn-similar-select-all')) {
+    $('btn-similar-select-all').addEventListener('click', () => {
+      const pool = window._similarPreviewPool || [];
+      window._similarManualEmpty = false;
+      state.taggerCurrentSimilarIds = pool.map((r) => r.id);
+      if (window._similarIsBulkMode) state.taggerBulkTargetIds = state.taggerCurrentSimilarIds.slice();
+      renderSimilarRowsTable(pool, state.taggerCurrentVendorTerm, window._similarIsBulkMode);
     });
   }
   if ($('btn-tag-filter-similar')) {
