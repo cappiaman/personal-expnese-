@@ -2,31 +2,24 @@
 
 A multi-user web application for managing **Bank Accounts**, **Paytm Excel**, **CRED**, and **Credit Card** statements in one place, separating transactions into **Paid for Company Expense**, **Gave Brother for Company Expense**, and **Personal Expense**, exporting **CA-ready PDF & Excel** reports (with Excel edit re-upload), and syncing everything to **Google Drive & Google Sheets**.
 
-## Features
-- **Admin Authorization Gate**: First registered user becomes **Super Admin**; subsequent sign-ups stay `Pending` until Admin approves them.
-- **4 Dedicated Dashboards**: Main Dashboard (Combined with Monthly / Quarterly / Yearly / All Time filters & interactive Bank/Card tiles), Company Dashboard, Personal Dashboard, and Credit Card Analysis.
-- **Per-Account & Per-Card Detail Pages**: Click any Bank Account or Credit Card on the Home Dashboard to view its own insights, statements, linked CC bill payments, and transactions.
-- **Multi-File Upload & AI Source Auto-Detection**: Drop multiple CSV, Excel (Bank/Paytm), CRED, and Credit Card statements at once — automatically detects source type, provider, and last-4 digits (and auto-creates missing sources).
-- **Zero-Duplication Engine**: Blocks exact duplicate files (SHA-256) and merges cross-source UTR/UPI Ref matches across Bank ↔ Paytm ↔ CRED.
-- **Multi-Currency Credit Card Support**: Handles dual FX + INR statements as well as foreign-only currencies (VND, USD, EUR, AED, SGD, THB, etc.) with editable INR billing amounts and bulk FX recalculation.
-- **CA Reports & Round-Trip Excel**: Download formatted CA PDF & 7+-tab CA Excel (including separate tabs for every Bank Account and Credit Card), edit in Excel, and re-upload to update Dashboard & Google Sheets.
-- **Google Drive & Sheets Sync**: Syncs all clean tabs, raw statements, and uploaded bills via [Code.gs](google_apps_script/Code.gs) (Google Apps Script) or a Google Service Account.
+## Deploy Frontend on Hostinger + Python Backend on Render / Railway / VPS
 
-## Deploy on Hostinger (Docker / VPS — Persistent Storage)
-
-1. SSH into your Hostinger VPS and clone the repo:
-   ```bash
-   git clone https://github.com/cappiaman/personal-expnese-.git
-   cd personal-expnese-
-   cp .env.example .env
-   ```
-2. Set a strong `APP_SECRET_KEY` inside `.env` (so logins persist across restarts).
-3. Start with persistent `data/` and `uploads/` volumes:
-   ```bash
-   docker compose up -d --build
-   ```
-4. Point your Hostinger domain / Nginx reverse proxy to `http://127.0.0.1:8000` (with SSL via Certbot or Hostinger hPanel).
-   Because `./data` and `./uploads` are mounted volumes, your logins, accounts, cards, statements, and bills persist across updates and restarts.
+1. **Hostinger Web Hosting (`*.hostingersite.com` or your domain)**:
+   - Connect your GitHub repo (`https://github.com/cappiaman/personal-expnese-.git`, branch `main`) in **Hostinger hPanel → Git**.
+   - Root `index.html`, `styles.css`, `app.js`, and `config.js` will load immediately at your Hostinger URL (and `.htaccess` protects backend files).
+2. **Python Backend (Render / Railway / Hostinger VPS)**:
+   - **Render**: Create a New Web Service (or Blueprint using `render.yaml`) connected to `https://github.com/cappiaman/personal-expnese-.git`.
+     - Build Command: `pip install -r requirements.txt`
+     - Start Command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+   - **Hostinger VPS (Docker)**:
+     ```bash
+     git clone https://github.com/cappiaman/personal-expnese-.git
+     cd personal-expnese-
+     cp .env.example .env
+     docker compose up -d --build
+     ```
+3. **Connect Frontend to Backend**:
+   - Either paste your Render/Railway/VPS URL directly into the **Backend API Server** box on the login page, **or** set `API_BASE_URL` in [config.js](config.js) and push to GitHub.
 
 ## Run Locally
 

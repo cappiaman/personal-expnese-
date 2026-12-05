@@ -90,13 +90,20 @@ function toast(msg, type = 'info') {
   setTimeout(() => el.remove(), 4600);
 }
 
+function getApiBaseUrl() {
+  const saved = (localStorage.getItem('af_api_base') || '').trim();
+  const configured =
+    (window.ACCOUNTSFLOW_CONFIG && window.ACCOUNTSFLOW_CONFIG.API_BASE_URL) || '';
+  return (saved || configured).replace(/\/+$/, '');
+}
+
 async function api(path, options = {}) {
   const headers = options.headers ? { ...options.headers } : {};
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
   if (!(options.body instanceof FormData) && options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const resp = await fetch(path, { ...options, headers });
+  const resp = await fetch(`${getApiBaseUrl()}${path}`, { ...options, headers });
   const isJson = (resp.headers.get('content-type') || '').includes('application/json');
   const data = isJson ? await resp.json() : await resp.text();
   if (!resp.ok) {
@@ -127,11 +134,24 @@ async function showAuthView() {
   $('auth-view').classList.remove('hidden');
   $('pending-view').classList.add('hidden');
   $('app-shell').classList.add('hidden');
+
+  const base = getApiBaseUrl();
+  if ($('api-base-url-input')) $('api-base-url-input').value = base;
+
   try {
     const boot = await api('/api/auth/bootstrap');
     $('first-admin-banner').classList.toggle('hidden', boot.has_users);
     $('approval-note-banner').classList.toggle('hidden', !boot.has_users);
-  } catch {}
+    if ($('api-server-status')) {
+      $('api-server-status').textContent = base ? `Connected: ${base}` : 'Connected to local/same-origin backend';
+    }
+  } catch {
+    if ($('api-server-form-wrap')) $('api-server-form-wrap').classList.remove('hidden');
+    if ($('api-server-notice')) $('api-server-notice').classList.remove('hidden');
+    if ($('api-server-status')) {
+      $('api-server-status').textContent = 'Backend unreachable. Enter your Render / Railway / VPS URL above and click Connect.';
+    }
+  }
 }
 
 function routeByUserStatus() {
@@ -1337,7 +1357,7 @@ async function downloadExport(endpoint, filename, statementId = null, bankAccoun
       : getDashboardFilterParams();
     const qs = params.toString();
     const urlPath = qs ? `${endpoint}?${qs}` : endpoint;
-    const resp = await fetch(urlPath, {
+    const resp = await fetch(`${getApiBaseUrl()}${urlPath}`, {
       headers: { Authorization: `Bearer ${state.token}` },
     });
     if (!resp.ok) throw new Error('Export failed');
@@ -1370,6 +1390,32 @@ function bindEvents() {
     $('register-form').classList.remove('hidden');
     $('login-form').classList.add('hidden');
   });
+
+  if ($('btn-toggle-api-box')) {
+    $('btn-toggle-api-box').addEventListener('click', () => {
+      $('api-server-form-wrap').classList.toggle('hidden');
+    });
+  }
+  if ($('btn-save-api-url')) {
+    $('btn-save-api-url').addEventListener('click', async () => {
+      const raw = ($('api-base-url-input').value || '').trim().replace(/\/+$/, '');
+      if (raw && !/^https?:\/\//i.test(raw)) {
+        return toast('Backend URL must start with https:// or http://', 'error');
+      }
+      localStorage.setItem('af_api_base', raw);
+      $('api-server-status').textContent = 'Testing connection...';
+      try {
+        const health = await api('/api/health');
+        if (health && health.ok) {
+          toast('Connected to backend server!', 'success');
+          await showAuthView();
+        }
+      } catch (err) {
+        $('api-server-status').textContent = `Could not reach backend: ${err.message}`;
+        toast(`Could not reach backend: ${err.message}`, 'error');
+      }
+    });
+  }
 
   $('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();

@@ -1,0 +1,10 @@
+DirectoryIndex index.html
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(app|data|uploads|tests|google_apps_script|\.git|\.venv)(/|$) - [F,L]
+</IfModule>
+
+<FilesMatch "\.(db|sqlite|env|py|pyc|sh|yml|yaml|gs)$">
+  Require all denied
+</FilesMatch>

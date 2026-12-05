@@ -7,9 +7,8 @@ DATA_DIR = Path(os.getenv("ACCOUNTS_DATA_DIR", BASE_DIR / "data"))
 UPLOAD_DIR = Path(os.getenv("ACCOUNTS_UPLOAD_DIR", BASE_DIR / "uploads"))
 STATEMENTS_DIR = UPLOAD_DIR / "statements"
 BILLS_DIR = UPLOAD_DIR / "bills"
-STATIC_DIR = BASE_DIR / "static"
 
-for directory in (DATA_DIR, UPLOAD_DIR, STATEMENTS_DIR, BILLS_DIR, STATIC_DIR):
+for directory in (DATA_DIR, UPLOAD_DIR, STATEMENTS_DIR, BILLS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = Path(os.getenv("ACCOUNTS_DB_PATH", DATA_DIR / "accounts.db"))

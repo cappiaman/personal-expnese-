@@ -337,3 +337,19 @@ def test_credit_card_vnd_fx_recalculation_and_editing(client):
 
     detail = client.get(f"/api/accounts/{card['id']}/detail", headers=headers).json()
     assert detail["summary"]["overview"]["total_debits"] == 1725.0  # 500000 * 0.00345
+
+
+def test_root_frontend_serving_and_cors_for_hostinger(client):
+    for path in ("/", "/styles.css", "/app.js", "/config.js", "/api/health"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+
+    cors = client.options(
+        "/api/auth/login",
+        headers={
+            "Origin": "https://certain-aquamarine-flamingo-50.hostingersite.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert cors.status_code == 200
+    assert cors.headers.get("access-control-allow-origin") == "*"

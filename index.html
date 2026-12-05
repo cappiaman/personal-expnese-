@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -79,6 +79,23 @@
           </div>
           <button class="btn btn-primary btn-block" type="submit">Create Account</button>
         </form>
+
+        <div id="api-server-box" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+          <div class="label-row">
+            <span class="muted small">Backend API Server</span>
+            <button id="btn-toggle-api-box" class="link-btn" type="button">Configure URL</button>
+          </div>
+          <div id="api-server-form-wrap" class="stack-sm hidden" style="margin-top:8px">
+            <div id="api-server-notice" class="info-banner hidden">
+              Frontend is live on Hostinger! Paste your Python FastAPI backend URL (Render / Railway / Hostinger VPS) below to connect.
+            </div>
+            <div class="inline-form" style="margin-bottom:0">
+              <input id="api-base-url-input" type="url" placeholder="https://your-backend.onrender.com" />
+              <button id="btn-save-api-url" class="btn btn-secondary btn-sm" type="button">Connect</button>
+            </div>
+            <span id="api-server-status" class="muted tiny" style="text-transform:none"></span>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -1103,6 +1120,7 @@
     </main>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
